@@ -1,0 +1,13 @@
+[package]
+name = "voice-isolator-cli"
+description = "Command line voice isolation, CPU only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "voice-isolator-rs"
+path = "src/main.rs"
+
+[dependencies]
+voice-isolator-core = { path = "../voice-isolator-core" }

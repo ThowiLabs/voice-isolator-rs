@@ -1,0 +1,15 @@
+Voice Isolator RS
+Copyright 2026 ThowiLabs
+
+This product is an independent CPU-only Rust implementation of the
+Inworld Voice Isolator v1.5 model architecture. The model weights
+(denoiser.safetensors) are the official Inworld checkpoint, distributed
+under the Apache License 2.0:
+
+  Inworld Voice Isolator
+  Copyright 2026 Inworld AI
+  https://huggingface.co/inworld/voice-isolator-v1.5
+
+The weights were trained on Inworld's first-party data and on VocalSet
+(CC BY 4.0), IndicVoices-R (CC BY 4.0) and VCTK (ODC-By 1.0), as stated
+in the upstream NOTICE.

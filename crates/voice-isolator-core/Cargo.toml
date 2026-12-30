@@ -1,0 +1,12 @@
+[package]
+name = "voice-isolator-core"
+description = "CPU-only Rust inference core for the Inworld Voice Isolator v1.5 model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Pure-Rust MP3 decoding. Writing an MP3 decoder by hand is not the
+# product; everything else in this crate is dependency-free.
+# MPL-2.0. See AGENTS.md.
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "id3v2"] }

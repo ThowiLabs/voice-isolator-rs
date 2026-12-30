@@ -1,0 +1,7 @@
+/target
+/models/
+*.safetensors
+*.viq
+*.wav
+*.mp3
+/dist/
