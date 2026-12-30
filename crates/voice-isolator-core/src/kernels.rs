@@ -211,6 +211,30 @@ pub fn add_inplace(out: &mut [f32], other: &[f32]) {
 }
 
 /// data[row] = data[row] * scale + shift, per channel, parallel.
+/// Dot product with AVX2 FMA accumulation (the scalar zip-sum form
+/// is a latency-bound FP chain: Rust does not reassociate floats).
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: checked AVX2+FMA above.
+        return unsafe { avx2::dot(a, b) };
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// dst += alpha * src, AVX2 where available.
+pub fn axpy(dst: &mut [f32], alpha: f32, src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: checked AVX2+FMA above.
+        unsafe { avx2::axpy(dst, alpha, src) };
+        return;
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += alpha * s;
+    }
+}
+
 pub fn affine_slice(data: &mut [f32], scale: &[f32], shift: &[f32]) {
     let width = scale.len();
     let sptr = scale.as_ptr() as usize;
@@ -306,17 +330,13 @@ pub fn softmax_rows(data: &mut [f32], width: usize) {
 }
 
 pub fn softmax_row(row: &mut [f32]) {
-    let max = row.iter().cloned().fold(f32::MIN, f32::max);
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
         // SAFETY: checked AVX2+FMA above.
-        let sum = unsafe { avx2::exp_sub_slice(row, max) };
-        let inv = 1.0 / sum;
-        for v in row.iter_mut() {
-            *v *= inv;
-        }
+        unsafe { avx2::softmax_row(row) };
         return;
     }
+    let max = row.iter().cloned().fold(f32::MIN, f32::max);
     let mut sum = 0.0f32;
     for v in row.iter_mut() {
         *v = exp_fast(*v - max);
@@ -402,6 +422,26 @@ pub fn pack_weight(w: &[f32], n: usize, k: usize) -> PackedWeight {
 fn pack_strided(b: &[f32], rsb: isize, csb: isize, k: usize, n: usize, panel: usize) -> Vec<f32> {
     let panels = n.div_ceil(panel);
     let mut data = vec![0.0f32; panels * k * panel];
+    if csb == 1 && panel == 16 {
+        // Panel rows are contiguous 16-float segments of b rows.
+        for p in 0..panels {
+            let cols = panel.min(n - p * panel);
+            for kk in 0..k {
+                // SAFETY: caller guarantees the strided view is valid.
+                let src = unsafe { b.as_ptr().offset(kk as isize * rsb + (p * panel) as isize) };
+                let dst = &mut data[(p * k + kk) * panel..(p * k + kk) * panel + cols];
+                // SAFETY: src covers cols values by the same contract.
+                dst.copy_from_slice(unsafe { std::slice::from_raw_parts(src, cols) });
+            }
+        }
+        return data;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if rsb == 1 && panel == 16 && has_avx2() {
+        // SAFETY: checked AVX2+FMA; caller guarantees the view.
+        unsafe { avx2::pack_transpose(b, csb, k, n, &mut data) };
+        return data;
+    }
     for p in 0..panels {
         for kk in 0..k {
             for j in 0..panel {
@@ -1033,6 +1073,80 @@ pub mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn softmax_row(row: &mut [f32]) {
+        unsafe {
+            let mut mv = _mm256_set1_ps(f32::MIN);
+            let mut i = 0;
+            while i + 8 <= row.len() {
+                mv = _mm256_max_ps(mv, _mm256_loadu_ps(row.as_ptr().add(i)));
+                i += 8;
+            }
+            let mut max = hsum_max_ps(mv);
+            while i < row.len() {
+                max = max.max(row[i]);
+                i += 1;
+            }
+            let sum = exp_sub_slice(row, max);
+            let inv = _mm256_set1_ps(1.0 / sum);
+            let mut i = 0;
+            while i + 8 <= row.len() {
+                let v = _mm256_loadu_ps(row.as_ptr().add(i));
+                _mm256_storeu_ps(row.as_mut_ptr().add(i), _mm256_mul_ps(v, inv));
+                i += 8;
+            }
+            let inv_s = 1.0 / sum;
+            while i < row.len() {
+                row[i] *= inv_s;
+                i += 1;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn hsum_max_ps(v: __m256) -> f32 {
+        unsafe {
+            let hi = _mm256_extractf128_ps(v, 1);
+            let lo = _mm256_castps256_ps128(v);
+            let s = _mm_max_ps(lo, hi);
+            let s = _mm_max_ps(s, _mm_shuffle_ps(s, s, 0x4E));
+            let s = _mm_max_ps(s, _mm_shuffle_ps(s, s, 0xB1));
+            _mm_cvtss_f32(s)
+        }
+    }
+
+    /// Rotary embedding on one qkv row segment: rotates the Q and
+    /// K thirds in place with precomputed cos/sin for this frame.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn rope_row(row: &mut [f32], width: usize, heads: usize, head_dim: usize, cos: &[f32], sin: &[f32]) {
+        unsafe {
+            let half = head_dim / 2;
+            for third in 0..2 {
+                for h in 0..heads {
+                    let hb = third * width + h * head_dim;
+                    let mut i = 0;
+                    while i + 8 <= half {
+                        let x1 = _mm256_loadu_ps(row.as_ptr().add(hb + i));
+                        let x2 = _mm256_loadu_ps(row.as_ptr().add(hb + i + half));
+                        let c = _mm256_loadu_ps(cos.as_ptr().add(i));
+                        let s = _mm256_loadu_ps(sin.as_ptr().add(i));
+                        _mm256_storeu_ps(row.as_mut_ptr().add(hb + i), _mm256_fnmadd_ps(x2, s, _mm256_mul_ps(x1, c)));
+                        _mm256_storeu_ps(row.as_mut_ptr().add(hb + i + half), _mm256_fmadd_ps(x1, s, _mm256_mul_ps(x2, c)));
+                        i += 8;
+                    }
+                    while i < half {
+                        let x1 = row[hb + i];
+                        let x2 = row[hb + i + half];
+                        row[hb + i] = x1 * cos[i] - x2 * sin[i];
+                        row[hb + i + half] = x1 * sin[i] + x2 * cos[i];
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
     #[inline]
     pub unsafe fn hsum_ps(v: __m256) -> f32 {
         unsafe {
@@ -1042,6 +1156,124 @@ pub mod avx2 {
             let s = _mm_hadd_ps(s, s);
             let s = _mm_hadd_ps(s, s);
             _mm_cvtss_f32(s)
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn dot(a: &[f32], b: &[f32]) -> f32 {
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); 4];
+            let mut i = 0;
+            while i + 32 <= a.len() {
+                for (j, accj) in acc.iter_mut().enumerate() {
+                    let av = _mm256_loadu_ps(a.as_ptr().add(i + j * 8));
+                    let bv = _mm256_loadu_ps(b.as_ptr().add(i + j * 8));
+                    *accj = _mm256_fmadd_ps(av, bv, *accj);
+                }
+                i += 32;
+            }
+            while i + 8 <= a.len() {
+                let av = _mm256_loadu_ps(a.as_ptr().add(i));
+                let bv = _mm256_loadu_ps(b.as_ptr().add(i));
+                acc[0] = _mm256_fmadd_ps(av, bv, acc[0]);
+                i += 8;
+            }
+            let sum = _mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3]));
+            let mut total = hsum_ps(sum);
+            while i < a.len() {
+                total += a[i] * b[i];
+                i += 1;
+            }
+            total
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn axpy(dst: &mut [f32], alpha: f32, src: &[f32]) {
+        unsafe {
+            let av = _mm256_set1_ps(alpha);
+            let mut i = 0;
+            while i + 8 <= dst.len() {
+                let d = _mm256_loadu_ps(dst.as_ptr().add(i));
+                let s = _mm256_loadu_ps(src.as_ptr().add(i));
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_fmadd_ps(av, s, d));
+                i += 8;
+            }
+            while i < dst.len() {
+                dst[i] += alpha * src[i];
+                i += 1;
+            }
+        }
+    }
+
+    /// Packs b[kk + j*csb] into 16-column panels via 8x8 AVX
+    /// transposes: panel p, row kk holds b[kk + (p*16+j)*csb].
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn pack_transpose(b: &[f32], csb: isize, k: usize, n: usize, out: &mut [f32]) {
+        unsafe {
+            let panels = n.div_ceil(16);
+            for p in 0..panels {
+                let cols = 16.min(n - p * 16);
+                let dst_base = out.as_mut_ptr().add(p * k * 16);
+                let mut kk = 0;
+                while kk + 8 <= k {
+                    let mut j = 0;
+                    while j + 8 <= cols {
+                        // Load 8 columns x 8 kk values, transpose.
+                        let mut r = [_mm256_setzero_ps(); 8];
+                        for (jj, rj) in r.iter_mut().enumerate() {
+                            *rj = _mm256_loadu_ps(
+                                b.as_ptr().offset(kk as isize + (p * 16 + j + jj) as isize * csb),
+                            );
+                        }
+                        let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+                        let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+                        let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+                        let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+                        let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+                        let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+                        let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+                        let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+                        let u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+                        let u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+                        let u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+                        let u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+                        let u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+                        let u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+                        let u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+                        let u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+                        let rows = [
+                            _mm256_permute2f128_ps(u0, u4, 0x20),
+                            _mm256_permute2f128_ps(u1, u5, 0x20),
+                            _mm256_permute2f128_ps(u2, u6, 0x20),
+                            _mm256_permute2f128_ps(u3, u7, 0x20),
+                            _mm256_permute2f128_ps(u0, u4, 0x31),
+                            _mm256_permute2f128_ps(u1, u5, 0x31),
+                            _mm256_permute2f128_ps(u2, u6, 0x31),
+                            _mm256_permute2f128_ps(u3, u7, 0x31),
+                        ];
+                        for (i, row) in rows.iter().enumerate() {
+                            _mm256_storeu_ps(dst_base.add((kk + i) * 16 + j), *row);
+                        }
+                        j += 8;
+                    }
+                    while j < cols {
+                        for i in 0..8 {
+                            *dst_base.add((kk + i) * 16 + j) =
+                                *b.as_ptr().offset((kk + i) as isize + (p * 16 + j) as isize * csb);
+                        }
+                        j += 1;
+                    }
+                    kk += 8;
+                }
+                while kk < k {
+                    for j in 0..cols {
+                        *dst_base.add(kk * 16 + j) =
+                            *b.as_ptr().offset(kk as isize + (p * 16 + j) as isize * csb);
+                    }
+                    kk += 1;
+                }
+            }
         }
     }
 
@@ -1146,30 +1378,44 @@ pub mod avx2 {
         y: &mut [f32],
     ) {
         unsafe {
+            // 32 channels per pass: delta/u/z rows are read in
+            // 128-byte segments so each cache line is fetched once,
+            // and the 32x16 state stays L1-resident.
             let mut cb = 0;
             while cb < channels {
-                let mut h = [_mm256_setzero_ps(); 16];
-                let dv = _mm256_loadu_ps(d.as_ptr().add(cb));
+                let groups = ((channels - cb) / 8).min(4);
+                let mut h = [[_mm256_setzero_ps(); 16]; 4];
+                let mut dv = [_mm256_setzero_ps(); 4];
+                for (g, dvg) in dv.iter_mut().enumerate().take(groups) {
+                    *dvg = _mm256_loadu_ps(d.as_ptr().add(cb + g * 8));
+                }
                 for ti in 0..seq {
                     let t = if reverse { seq - 1 - ti } else { ti };
-                    let idx = t * channels + cb;
-                    let step = _mm256_loadu_ps(delta.as_ptr().add(idx));
-                    let x = _mm256_loadu_ps(u.as_ptr().add(t * stride + cb));
-                    let drive = _mm256_mul_ps(step, x);
-                    let mut out = _mm256_mul_ps(x, dv);
+                    let mut bv = [_mm256_setzero_ps(); 16];
+                    let mut cv = [_mm256_setzero_ps(); 16];
                     for n in 0..16 {
-                        let av = _mm256_loadu_ps(a_t.as_ptr().add(n * channels + cb));
-                        let decay = exp_ps(_mm256_mul_ps(step, av));
-                        let bv = _mm256_set1_ps(b[t * 16 + n]);
-                        h[n] = _mm256_fmadd_ps(decay, h[n], _mm256_mul_ps(drive, bv));
-                        let cv = _mm256_set1_ps(c[t * 16 + n]);
-                        out = _mm256_fmadd_ps(h[n], cv, out);
+                        bv[n] = _mm256_set1_ps(b[t * 16 + n]);
+                        cv[n] = _mm256_set1_ps(c[t * 16 + n]);
                     }
-                    let zv = _mm256_loadu_ps(z.as_ptr().add(t * stride + cb));
-                    out = _mm256_mul_ps(out, silu_ps(zv));
-                    _mm256_storeu_ps(y.as_mut_ptr().add(idx), out);
+                    for g in 0..groups {
+                        let ch = cb + g * 8;
+                        let idx = t * channels + ch;
+                        let step = _mm256_loadu_ps(delta.as_ptr().add(idx));
+                        let x = _mm256_loadu_ps(u.as_ptr().add(t * stride + ch));
+                        let drive = _mm256_mul_ps(step, x);
+                        let mut out = _mm256_mul_ps(x, dv[g]);
+                        for n in 0..16 {
+                            let av = _mm256_loadu_ps(a_t.as_ptr().add(n * channels + ch));
+                            let decay = exp_ps(_mm256_mul_ps(step, av));
+                            h[g][n] = _mm256_fmadd_ps(decay, h[g][n], _mm256_mul_ps(drive, bv[n]));
+                            out = _mm256_fmadd_ps(h[g][n], cv[n], out);
+                        }
+                        let zv = _mm256_loadu_ps(z.as_ptr().add(t * stride + ch));
+                        out = _mm256_mul_ps(out, silu_ps(zv));
+                        _mm256_storeu_ps(y.as_mut_ptr().add(idx), out);
+                    }
                 }
-                cb += 8;
+                cb += groups * 8;
             }
         }
     }
@@ -1186,28 +1432,33 @@ pub mod avx2 {
         bias: &[f32],
     ) {
         unsafe {
-            let mut prev = vec![0.0f32; 3 * channels];
+            // Ring of the three previous original rows (the output
+            // overwrites u in place); no shifting copies per step.
+            let mut ring = vec![0.0f32; 3 * channels];
             let mut cur = vec![0.0f32; channels];
             for ti in 0..seq {
                 let t = if reverse { seq - 1 - ti } else { ti };
                 cur.copy_from_slice(&u[t * stride..t * stride + channels]);
+                // Tap j reads the row from step ti-3+j, held in
+                // ring slot (ti-3+j) % 3; steps before 0 are zero
+                // and skipped.
                 let mut cb = 0;
                 while cb < channels {
                     let mut acc = _mm256_loadu_ps(bias.as_ptr().add(cb));
-                    for tap in 0..4 {
-                        let src = if tap < 3 {
-                            prev.as_ptr().add(tap * channels + cb)
-                        } else {
-                            cur.as_ptr().add(cb)
-                        };
-                        let wv = _mm256_loadu_ps(w.as_ptr().add(tap * channels + cb));
-                        acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(src), acc);
+                    for tap in 0..3 {
+                        let back = 3 - tap;
+                        if ti >= back {
+                            let src = ring.as_ptr().add(((ti - back) % 3) * channels + cb);
+                            let wv = _mm256_loadu_ps(w.as_ptr().add(tap * channels + cb));
+                            acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(src), acc);
+                        }
                     }
+                    let wv = _mm256_loadu_ps(w.as_ptr().add(3 * channels + cb));
+                    acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(cur.as_ptr().add(cb)), acc);
                     _mm256_storeu_ps(u.as_mut_ptr().add(t * stride + cb), silu_ps(acc));
                     cb += 8;
                 }
-                prev.copy_within(channels..3 * channels, 0);
-                prev[2 * channels..3 * channels].copy_from_slice(&cur);
+                ring[(ti % 3) * channels..(ti % 3 + 1) * channels].copy_from_slice(&cur);
             }
         }
     }

@@ -12,6 +12,7 @@ use crate::weights::{load_checkpoint, BlockKind, Checkpoint, Config};
 use crate::{err, Result};
 use std::path::Path;
 
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     Foreground,
@@ -400,6 +401,9 @@ fn copy_columns(x: &[f32], rows: usize, stride: usize, offset: usize, cols: usiz
 
 /// Transposes x[a, b, width] into out[b, a, width], parallel.
 fn transpose_ab(x: &[f32], a: usize, b: usize, width: usize, out: &mut [f32]) {
+        transpose_ab_inner(x, a, b, width, out);
+}
+fn transpose_ab_inner(x: &[f32], a: usize, b: usize, width: usize, out: &mut [f32]) {
     let xptr = x.as_ptr() as usize;
     kernels::parallel_rows(out, a * width, |chunk, first_b| {
         let count = chunk.len() / (a * width);
@@ -437,6 +441,21 @@ fn apply_rope(qkv: &mut [f32], batch: usize, seq: usize, heads: usize, head_dim:
         for r in 0..count {
             let frame = (first + r) % seq;
             let row = &mut chunk[r * 3 * width..(r + 1) * 3 * width];
+            #[cfg(target_arch = "x86_64")]
+            if kernels::has_avx2() {
+                // SAFETY: checked AVX2+FMA above.
+                unsafe {
+                    kernels::avx2::rope_row(
+                        row,
+                        width,
+                        heads,
+                        head_dim,
+                        &cos[frame * half..(frame + 1) * half],
+                        &sin[frame * half..(frame + 1) * half],
+                    )
+                };
+                continue;
+            }
             for third in 0..2 {
                 let base = third * width;
                 for h in 0..heads {
@@ -485,6 +504,11 @@ fn attention(
             let end = (start + per).min(tasks);
             scope.spawn(move || {
                 let mut scores = vec![0.0f32; seq * seq];
+                // Contiguous per-head Q/K/V: the strided qkv layout
+                // makes every GEMM operand cache-hostile.
+                let mut qbuf = vec![0.0f32; seq * head_dim];
+                let mut kbuf = vec![0.0f32; seq * head_dim];
+                let mut vbuf = vec![0.0f32; seq * head_dim];
                 for task in start..end {
                     let (bb, h) = (task / heads, task % heads);
                     // SAFETY: tasks partition the output heads; qkv is
@@ -494,13 +518,22 @@ fn attention(
                         let out = std::slice::from_raw_parts_mut(optr as *mut f32, batch * seq * width);
                         let base = bb * seq * 3 * width + h * head_dim;
                         if seq > 64 {
-                            kernels::gemm_strided(
-                                &qkv[base..],
-                                (3 * width) as isize,
+                            for t in 0..seq {
+                                let src = base + t * 3 * width;
+                                qbuf[t * head_dim..(t + 1) * head_dim]
+                                    .copy_from_slice(&qkv[src..src + head_dim]);
+                                kbuf[t * head_dim..(t + 1) * head_dim]
+                                    .copy_from_slice(&qkv[src + width..src + width + head_dim]);
+                                vbuf[t * head_dim..(t + 1) * head_dim]
+                                    .copy_from_slice(&qkv[src + 2 * width..src + 2 * width + head_dim]);
+                            }
+                                                        kernels::gemm_strided(
+                                &qbuf,
+                                head_dim as isize,
                                 1,
-                                &qkv[base + width..],
+                                &kbuf,
                                 1,
-                                (3 * width) as isize,
+                                head_dim as isize,
                                 seq,
                                 head_dim,
                                 seq,
@@ -508,15 +541,15 @@ fn attention(
                                 &mut scores,
                                 seq,
                             );
-                            for row in scores.chunks_exact_mut(seq) {
+                                                        for row in scores.chunks_exact_mut(seq) {
                                 kernels::softmax_row(row);
                             }
-                            kernels::gemm_strided(
+                                                        kernels::gemm_strided(
                                 &scores,
                                 seq as isize,
                                 1,
-                                &qkv[base + 2 * width..],
-                                (3 * width) as isize,
+                                &vbuf,
+                                head_dim as isize,
                                 1,
                                 seq,
                                 seq,
@@ -531,8 +564,7 @@ fn attention(
                                 for j in 0..seq {
                                     let k = &qkv[base + width + j * 3 * width
                                         ..base + width + j * 3 * width + head_dim];
-                                    scores[i * seq + j] =
-                                        q.iter().zip(k).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                    scores[i * seq + j] = kernels::dot(q, k) * scale;
                                 }
                             }
                             for row in scores.chunks_exact_mut(seq) {
@@ -546,24 +578,20 @@ fn attention(
                                     let p = scores[i * seq + j];
                                     let v = &qkv[base + 2 * width + j * 3 * width
                                         ..base + 2 * width + j * 3 * width + head_dim];
-                                    for d in 0..head_dim {
-                                        dst[d] += p * v[d];
-                                    }
+                                    kernels::axpy(dst, p, v);
                                 }
                             }
                         }
-                        if exclusive {
+                                                if exclusive {
                             for t in 0..seq {
                                 let v = &qkv[base + 2 * width + t * 3 * width
                                     ..base + 2 * width + t * 3 * width + head_dim];
                                 let o = &mut out[(bb * seq + t) * width + h * head_dim
                                     ..(bb * seq + t) * width + (h + 1) * head_dim];
-                                let dot: f32 = o.iter().zip(v).map(|(a, b)| a * b).sum();
-                                let norm: f32 = v.iter().map(|a| a * a).sum();
+                                let dot: f32 = kernels::dot(o, v);
+                                let norm: f32 = kernels::dot(v, v);
                                 let coef = dot / norm.max(1e-6);
-                                for d in 0..head_dim {
-                                    o[d] -= coef * v[d];
-                                }
+                                kernels::axpy(o, -coef, v);
                             }
                         }
                     }
@@ -617,7 +645,7 @@ impl Model {
         layer.in_proj.forward(input, tokens, Activation::None, &mut scratch.a[..tokens * 2 * inner]);
         kernels::conv_silu(&mut scratch.a[..tokens * 2 * inner], rows, seq, inner, 2 * inner, reverse, &layer.conv_w_t, &layer.conv_bias);
         let xbc_width = dt_rank + 2 * state;
-        kernels::gemm_packed(
+                kernels::gemm_packed(
             &scratch.a[..tokens * 2 * inner],
             (2 * inner) as isize,
             1,
@@ -660,7 +688,7 @@ impl Model {
             &mut bc[tokens * state..2 * tokens * state],
         );
         // Scan into scratch.b, reading x/z strided from scratch.a.
-        kernels::selective_scan(
+                kernels::selective_scan(
             &scratch.a[..tokens * 2 * inner],
             &scratch.d[..tokens * inner],
             &scratch.small[bc_at..bc_at + tokens * state],
@@ -705,7 +733,7 @@ impl Model {
         // last step and reads e, not f.
         let back_slice = unsafe { std::slice::from_raw_parts_mut(back, tokens * width) };
         self.mamba_layer(&block.backward, x, rows, seq, true, scratch, back_slice);
-        // cat(forward + x, backward + x) into scratch.b.
+                // cat(forward + x, backward + x) into scratch.b.
         let xptr = x.as_ptr() as usize;
         let hptr = scratch.h.as_ptr() as usize;
         let fptr = scratch.f.as_ptr() as usize;
@@ -779,7 +807,7 @@ impl Model {
         // Encode: per-band LayerNorm + Linear over interleaved
         // real/imaginary bin components, bias carries the band and
         // policy embeddings.
-        let mut features = vec![0.0f32; tokens * width];
+                let mut features = vec![0.0f32; tokens * width];
         for (band, &(start, end)) in self.edges.iter().enumerate() {
             let band_bins = end - start;
             let mut input = vec![0.0f32; frames * 2 * band_bins];
@@ -804,7 +832,7 @@ impl Model {
             self.run_block(block, &mut features, bands, frames, scratch);
         }
 
-        // Decoder condition affine, then per-band heads into
+                // Decoder condition affine, then per-band heads into
         // raw[frames, bins, 4].
         kernels::affine_slice(&mut features, &self.decoder_scale, &self.decoder_shift);
         let mut raw = vec![0.0f32; frames * bins * 4];
