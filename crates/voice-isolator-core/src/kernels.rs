@@ -861,10 +861,10 @@ pub mod avx2 {
             let k = _mm256_sub_ps(_mm256_add_ps(y, magic), magic);
             let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.42860677e-6),
                         _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125), x));
-            // exp(r), degree-5 Horner; |r| <= ln(2)/2 so the
-            // dropped term is below 2.3e-6 relative.
-            let mut p = _mm256_set1_ps(1.0 / 120.0);
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 24.0));
+            // exp(r), degree-4 Horner; |r| <= ln(2)/2 so the
+            // dropped term is below 4e-5 relative, far under the
+            // q4 model noise floor.
+            let mut p = _mm256_set1_ps(1.0 / 24.0);
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 6.0));
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0));
@@ -959,10 +959,18 @@ pub mod avx2 {
     #[inline]
     unsafe fn softplus_ps(x: __m256) -> __m256 {
         unsafe {
-            // softplus(x) = max(x, 0) + log1p(exp(-|x|))
+            // softplus(x) = max(x, 0) + log1p(exp(-|x|)), with
+            // log1p(e) = 2*atanh(e/(2+e)) as a short series in
+            // t = e/(2+e) <= 1/3 (dropped term below 6e-6).
             let ax = _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)));
             let e = exp_ps(_mm256_mul_ps(_mm256_set1_ps(-1.0), ax));
-            let l = log_ps(_mm256_add_ps(_mm256_set1_ps(1.0), e));
+            let t = _mm256_mul_ps(e, rcp_ps(_mm256_add_ps(_mm256_set1_ps(2.0), e)));
+            let t2 = _mm256_mul_ps(t, t);
+            let mut p = _mm256_set1_ps(1.0 / 7.0);
+            p = _mm256_fmadd_ps(p, t2, _mm256_set1_ps(1.0 / 5.0));
+            p = _mm256_fmadd_ps(p, t2, _mm256_set1_ps(1.0 / 3.0));
+            p = _mm256_fmadd_ps(p, t2, _mm256_set1_ps(1.0));
+            let l = _mm256_mul_ps(_mm256_set1_ps(2.0), _mm256_mul_ps(t, p));
             let pos = _mm256_max_ps(x, _mm256_setzero_ps());
             _mm256_add_ps(pos, l)
         }

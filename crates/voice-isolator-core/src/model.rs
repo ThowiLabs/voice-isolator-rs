@@ -796,6 +796,11 @@ impl Model {
     /// Voice for one window of model-rate audio (any length up to the
     /// chunk size; longer input is the caller's render loop).
     fn forward_window(&self, audio: &[f32], policy: Policy, scratch: &mut Scratch) -> Vec<f32> {
+        // Digital-silence windows need no inference: the voice is
+        // silence and the background keeps the (silent) input.
+        if audio.iter().all(|v| v.abs() < 1e-5) {
+            return vec![0.0; audio.len()];
+        }
         let config = &self.config;
         let width = config.width;
         let bins = config.n_fft / 2 + 1;
