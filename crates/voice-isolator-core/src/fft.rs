@@ -89,20 +89,24 @@ pub fn stft(audio: &[f32], n_fft: usize, hop: usize, window: &[f32]) -> Vec<f32>
         }
     };
     let mut out = vec![0.0f32; frames * bins * 2];
-    let mut re = vec![0.0f32; n_fft];
-    let mut im = vec![0.0f32; n_fft];
-    for t in 0..frames {
-        let start = t as isize * hop as isize - pad as isize;
-        for i in 0..n_fft {
-            re[i] = sample(start + i as isize) * window[i];
-            im[i] = 0.0;
+    crate::kernels::parallel_rows(&mut out, bins * 2, |chunk, first| {
+        let count = chunk.len() / (bins * 2);
+        let mut re = vec![0.0f32; n_fft];
+        let mut im = vec![0.0f32; n_fft];
+        for ti in 0..count {
+            let t = first + ti;
+            let start = t as isize * hop as isize - pad as isize;
+            for i in 0..n_fft {
+                re[i] = sample(start + i as isize) * window[i];
+                im[i] = 0.0;
+            }
+            fft(&mut re, &mut im, false);
+            for b in 0..bins {
+                chunk[(ti * bins + b) * 2] = re[b];
+                chunk[(ti * bins + b) * 2 + 1] = im[b];
+            }
         }
-        fft(&mut re, &mut im, false);
-        for b in 0..bins {
-            out[(t * bins + b) * 2] = re[b];
-            out[(t * bins + b) * 2 + 1] = im[b];
-        }
-    }
+    });
     out
 }
 
@@ -112,23 +116,35 @@ pub fn istft(spec: &[f32], frames: usize, n_fft: usize, hop: usize, window: &[f3
     let bins = n_fft / 2 + 1;
     let pad = n_fft / 2;
     let total = (frames - 1) * hop + n_fft;
+    // Inverse FFTs in parallel into per-frame buffers, then a
+    // serial overlap-add (cheap next to the transforms).
+    let mut frame_out = vec![0.0f32; frames * n_fft];
+    crate::kernels::parallel_rows(&mut frame_out, n_fft, |chunk, first| {
+        let count = chunk.len() / n_fft;
+        let mut re = vec![0.0f32; n_fft];
+        let mut im = vec![0.0f32; n_fft];
+        for ti in 0..count {
+            let t = first + ti;
+            for b in 0..bins {
+                re[b] = spec[(t * bins + b) * 2];
+                im[b] = spec[(t * bins + b) * 2 + 1];
+            }
+            for b in 1..bins - 1 {
+                re[n_fft - b] = re[b];
+                im[n_fft - b] = -im[b];
+            }
+            fft(&mut re, &mut im, true);
+            for i in 0..n_fft {
+                chunk[ti * n_fft + i] = re[i] * window[i];
+            }
+        }
+    });
     let mut acc = vec![0.0f32; total];
     let mut envelope = vec![0.0f32; total];
-    let mut re = vec![0.0f32; n_fft];
-    let mut im = vec![0.0f32; n_fft];
     for t in 0..frames {
-        for b in 0..bins {
-            re[b] = spec[(t * bins + b) * 2];
-            im[b] = spec[(t * bins + b) * 2 + 1];
-        }
-        for b in 1..bins - 1 {
-            re[n_fft - b] = re[b];
-            im[n_fft - b] = -im[b];
-        }
-        fft(&mut re, &mut im, true);
         let start = t * hop;
         for i in 0..n_fft {
-            acc[start + i] += re[i] * window[i];
+            acc[start + i] += frame_out[t * n_fft + i];
             envelope[start + i] += window[i] * window[i];
         }
     }

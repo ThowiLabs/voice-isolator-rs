@@ -835,20 +835,29 @@ impl Model {
 
         // Bounded complex mask + bounded residual correction.
         let bound = config.correction_bound;
-        for idx in 0..frames * bins {
-            let r = &raw[idx * 4..idx * 4 + 4];
-            let mask_re = 2.0 * kernels::tanh_fast(r[0]);
-            let mask_im = 2.0 * kernels::tanh_fast(r[1]);
-            let res_re = kernels::tanh_fast(r[2]);
-            let res_im = kernels::tanh_fast(r[3]);
-            let spec_re = spec[idx * 2];
-            let spec_im = spec[idx * 2 + 1];
-            let magnitude = (spec_re * spec_re + spec_im * spec_im).sqrt();
-            let norm = (res_re * res_re + res_im * res_im).sqrt().max(1.0);
-            let res_scale = bound * magnitude / norm;
-            spec[idx * 2] = spec_re * mask_re - spec_im * mask_im + res_re * res_scale;
-            spec[idx * 2 + 1] = spec_re * mask_im + spec_im * mask_re + res_im * res_scale;
-        }
+        let raw_ptr = raw.as_ptr() as usize;
+        kernels::parallel_rows(&mut spec, bins * 2, |chunk, first| {
+            let count = chunk.len() / (bins * 2);
+            for ti in 0..count {
+                let frame = first + ti;
+                for b in 0..bins {
+                    let idx = frame * bins + b;
+                    // SAFETY: raw covers frames*bins*4 and is read-only.
+                    let r = unsafe { std::slice::from_raw_parts((raw_ptr as *const f32).add(idx * 4), 4) };
+                    let mask_re = 2.0 * kernels::tanh_fast(r[0]);
+                    let mask_im = 2.0 * kernels::tanh_fast(r[1]);
+                    let res_re = kernels::tanh_fast(r[2]);
+                    let res_im = kernels::tanh_fast(r[3]);
+                    let spec_re = chunk[(ti * bins + b) * 2];
+                    let spec_im = chunk[(ti * bins + b) * 2 + 1];
+                    let magnitude = (spec_re * spec_re + spec_im * spec_im).sqrt();
+                    let norm = (res_re * res_re + res_im * res_im).sqrt().max(1.0);
+                    let res_scale = bound * magnitude / norm;
+                    chunk[(ti * bins + b) * 2] = spec_re * mask_re - spec_im * mask_im + res_re * res_scale;
+                    chunk[(ti * bins + b) * 2 + 1] = spec_re * mask_im + spec_im * mask_re + res_im * res_scale;
+                }
+            }
+        });
         let correction = fft::istft(&spec, frames, config.n_fft, config.hop_length, &self.window, audio.len());
         audio.iter().zip(&correction).map(|(a, c)| a + c).collect()
     }
