@@ -79,7 +79,9 @@ The API underneath, for scripts and agents:
 - `GET /api/jobs/<id>/events` the same job JSON as server-sent
   progress events, updated twice a second until a terminal state.
 - `GET /api/jobs/<id>/voice` and `GET /api/jobs/<id>/background`
-  download the stems (`409` until the job is done).
+  download the stems (`409` until the job is done). HTTP Range
+  requests are supported (`206` with `Content-Range`), so the
+  in-page players can seek forward and back.
 - `DELETE /api/jobs/<id>` removes a queued, done or failed job and
   its files (`409` while running).
 - `GET /api/health` and `GET /api/devices` version, model, CPU
@@ -140,9 +142,10 @@ Release zips are self-contained (binary plus
 
 `--device auto` (the default) uses every supported NVIDIA GPU
 (compute capability 7.5+, Turing and later) when the display driver
-is present, and falls back to CPU with a clear warning otherwise;
-`--device cuda` does the same, `cuda:N` or `cuda:N,M` picks GPUs,
-and `--device cpu` forces CPU. The CUDA kernels are embedded PTX
+is present, and uses CPU otherwise: no GPU is a normal state, not
+an error, reported as `cpu (no GPU found)`. `--device cuda`
+requires a supported GPU and fails with a clear error without one;
+`cuda:N` or `cuda:N,M` picks GPUs, and `--device cpu` forces CPU. The CUDA kernels are embedded PTX
 JIT-compiled by the driver at runtime, so target machines need only
 the NVIDIA driver, never a CUDA toolkit. Weights upload once per
 GPU (fp16 tensor-core GEMMs with fp32 accumulation;
@@ -150,8 +153,8 @@ GPU (fp16 tensor-core GEMMs with fp32 accumulation;
 GPUs and parallel window slots per GPU scale with VRAM (one slot
 per 4 GiB, capped at 4; a slot measured about 1.6 GiB peak on a
 Tesla T4). `--batch` caps total windows in flight. A GPU that fails
-setup is skipped with a warning; CPU takes over only when no GPU
-works. The devices actually used are printed and reported in
+setup is skipped with a warning; in auto mode CPU takes over when
+no GPU works. The devices actually used are printed and reported in
 `--json` events. Measured on the 22.4 s test song: Tesla T4
 3.96 s process time (5.7x real time), NVIDIA L4 2.74 s (8.2x),
 versus about 72 s on a 4-core Haswell CPU; voice output matched

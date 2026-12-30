@@ -8,7 +8,7 @@ use crate::executor::{cpu_specs, WindowPool};
 use crate::pipeline::{process_file, CheckpointMode, FileEvent, FileJob, OutputFormatChoice};
 use crate::{default_model_path, eta_seconds, resolve_devices, VERSION};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +42,7 @@ struct JobState {
     windows_total: Option<usize>,
     device: Option<String>,
     warning: Option<String>,
+    notice: Option<String>,
     error: Option<String>,
     duration_seconds: Option<f64>,
     process_seconds: Option<f64>,
@@ -59,6 +60,7 @@ impl JobState {
             windows_total: None,
             device: None,
             warning: None,
+            notice: None,
             error: None,
             duration_seconds: None,
             process_seconds: None,
@@ -88,7 +90,7 @@ impl Job {
             None => "null".to_string(),
         };
         format!(
-            "{{\"id\":{},\"name\":{},\"status\":{},\"policy\":{},\"device\":{},\"percent\":{},\"eta_seconds\":{},\"elapsed_seconds\":{:.1},\"windows_done\":{},\"windows_total\":{},\"duration_seconds\":{},\"process_seconds\":{},\"warning\":{},\"error\":{},\"voice_url\":{},\"background_url\":{}}}",
+            "{{\"id\":{},\"name\":{},\"status\":{},\"policy\":{},\"device\":{},\"percent\":{},\"eta_seconds\":{},\"elapsed_seconds\":{:.1},\"windows_done\":{},\"windows_total\":{},\"duration_seconds\":{},\"process_seconds\":{},\"warning\":{},\"notice\":{},\"error\":{},\"voice_url\":{},\"background_url\":{}}}",
             quote(&self.id),
             quote(&self.name),
             quote(state.status),
@@ -102,6 +104,7 @@ impl Job {
             opt_num(state.duration_seconds, 3),
             opt_num(state.process_seconds, 3),
             state.warning.as_ref().map(|w| quote(w)).unwrap_or_else(|| "null".into()),
+            state.notice.as_ref().map(|n| quote(n)).unwrap_or_else(|| "null".into()),
             state.error.as_ref().map(|e| quote(e)).unwrap_or_else(|| "null".into()),
             if done { quote(&format!("/api/jobs/{}/voice", self.id)) } else { "null".into() },
             if done { quote(&format!("/api/jobs/{}/background", self.id)) } else { "null".into() },
@@ -114,6 +117,8 @@ struct Pools {
     cpu: Option<WindowPool>,
     cuda: Option<WindowPool>,
     cuda_warning: Option<String>,
+    cuda_notice: Option<String>,
+    cuda_error: Option<String>,
     cuda_tried: bool,
 }
 
@@ -144,43 +149,80 @@ impl Server {
     }
 
     /// Resolves a job device to a pool, creating the CUDA pool on
-    /// first use. Any CUDA failure falls back to CPU with a warning
-    /// carried into the job state, same as the CLI.
-    fn pool_for(&self, choice: &DeviceChoice) -> (WindowPool, Option<String>) {
+    /// first use. Auto without a GPU is a normal CPU job with a
+    /// neutral notice; explicit CUDA without a GPU is an error.
+    fn pool_for(
+        &self,
+        choice: &DeviceChoice,
+    ) -> Result<(WindowPool, Option<String>, Option<String>), String> {
         let mut pools = self.pools.lock().unwrap();
         match choice {
-            DeviceChoice::Cpu => (self.cpu_pool(&mut pools), None),
+            DeviceChoice::Cpu => Ok((self.cpu_pool(&mut pools), None, None)),
             DeviceChoice::Auto | DeviceChoice::Cuda(_) => {
                 if let Some(pool) = &pools.cuda {
-                    return (pool.clone(), pools.cuda_warning.clone());
+                    return Ok((pool.clone(), pools.cuda_warning.clone(), None));
                 }
                 if pools.cuda_tried {
-                    let warning = pools.cuda_warning.clone();
-                    return (self.cpu_pool(&mut pools), warning);
+                    return match choice {
+                        DeviceChoice::Auto => Ok((
+                            self.cpu_pool(&mut pools),
+                            pools.cuda_warning.clone(),
+                            pools.cuda_notice.clone(),
+                        )),
+                        _ => Err(pools.cuda_error.clone().unwrap_or_else(|| {
+                            crate::no_gpu_message("no supported CUDA GPU")
+                        })),
+                    };
                 }
                 pools.cuda_tried = true;
-                let (specs, label, warning) = resolve_devices(choice, &self.model, 1);
-                pools.cuda_warning = warning.clone();
-                if label == "cpu" {
-                    return (self.cpu_pool(&mut pools), warning);
+                let resolved = match resolve_devices(choice, &self.model, 1) {
+                    Ok(resolved) => resolved,
+                    Err(message) => {
+                        pools.cuda_error = Some(message.clone());
+                        return Err(message);
+                    }
+                };
+                pools.cuda_warning = resolved.warning.clone();
+                pools.cuda_notice = resolved.notice.clone();
+                if resolved.label.starts_with("cpu") {
+                    pools.cuda_error = Some(crate::no_gpu_message(
+                        "no supported CUDA GPU",
+                    ));
+                    let mut pool = self.cpu_pool(&mut pools);
+                    pool.label = resolved.label;
+                    return Ok((pool, resolved.warning, resolved.notice));
                 }
-                let mut pool =
-                    WindowPool::spawn_owned(Arc::clone(&self.model), specs, label);
+                let mut pool = WindowPool::spawn_owned(
+                    Arc::clone(&self.model),
+                    resolved.specs,
+                    resolved.label,
+                );
                 pool.in_flight_limit =
                     if self.batch > 0 { self.batch } else { pool.slots }.max(1);
                 pools.cuda = Some(pool.clone());
-                (pool, warning)
+                Ok((pool, resolved.warning, resolved.notice))
             }
         }
     }
 
     fn run_job(&self, job: &Arc<Job>) {
-        let (pool, warning) = self.pool_for(&job.device);
+        let (pool, warning, notice) = match self.pool_for(&job.device) {
+            Ok(resolved) => resolved,
+            Err(message) => {
+                let mut state = job.state.lock().unwrap();
+                state.status = "error";
+                state.finished_at = Some(Instant::now());
+                eprintln!("job {} error: {message}", job.id);
+                state.error = Some(message);
+                return;
+            }
+        };
         {
             let mut state = job.state.lock().unwrap();
             state.status = "running";
             state.device = Some(pool.label.clone());
             state.warning = warning;
+            state.notice = notice;
         }
         eprintln!("job {} {} on {}", job.id, job.name, pool.label);
         let file_job = FileJob {
@@ -346,6 +388,7 @@ struct Request {
     path: String,
     query: HashMap<String, String>,
     content_length: Option<u64>,
+    range: Option<String>,
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
@@ -370,10 +413,13 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
     let mut content_length = None;
+    let mut range = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse::<u64>().ok();
+            } else if name.trim().eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_string());
             }
         }
     }
@@ -381,7 +427,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         Some((path, qs)) => (path.to_string(), parse_query(qs)),
         None => (target, HashMap::new()),
     };
-    Some(Request { method, path, query, content_length })
+    Some(Request { method, path, query, content_length, range })
 }
 
 fn parse_query(qs: &str) -> HashMap<String, String> {
@@ -445,7 +491,9 @@ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8])
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        206 => "Partial Content",
         409 => "Conflict",
+        416 => "Range Not Satisfiable",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "Status",
@@ -501,10 +549,22 @@ fn handle(mut stream: TcpStream, server: &Arc<Server>) {
                 match (request.method.as_str(), action) {
                     ("GET", None) => respond_json(&mut stream, 200, &job.json()),
                     ("GET", Some("events")) => events(&mut stream, &job),
-                    ("GET", Some("voice")) => download(&mut stream, &job, &job.voice, "voice"),
-                    ("GET", Some("background")) => {
-                        download(&mut stream, &job, &job.background, "background")
-                    }
+                    ("GET", Some("voice")) | ("HEAD", Some("voice")) => download(
+                        &mut stream,
+                        &job,
+                        &job.voice,
+                        "voice",
+                        request.range.as_deref(),
+                        request.method == "HEAD",
+                    ),
+                    ("GET", Some("background")) | ("HEAD", Some("background")) => download(
+                        &mut stream,
+                        &job,
+                        &job.background,
+                        "background",
+                        request.range.as_deref(),
+                        request.method == "HEAD",
+                    ),
                     ("DELETE", None) => {
                         let status = job.state.lock().unwrap().status;
                         if status == "running" {
@@ -528,8 +588,10 @@ fn handle(mut stream: TcpStream, server: &Arc<Server>) {
 
 fn devices(stream: &mut TcpStream, server: &Server) {
     let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
-    let (gpus, cuda_error) = match probe_gpus() {
+    // No GPU is a normal state: auto simply uses the CPU.
+    let (gpus, notice) = match probe_gpus() {
         Ok(gpus) => {
+            let any_supported = gpus.iter().any(|gpu| gpu.supported());
             let list: Vec<String> = gpus
                 .iter()
                 .map(|gpu| {
@@ -544,17 +606,23 @@ fn devices(stream: &mut TcpStream, server: &Server) {
                     )
                 })
                 .collect();
-            (list.join(","), "null".to_string())
+            let notice = if any_supported {
+                "null".to_string()
+            } else {
+                quote("CPU (no GPU found)")
+            };
+            (list.join(","), notice)
         }
-        Err(e) => (String::new(), quote(&e)),
+        Err(_) => (String::new(), quote("CPU (no GPU found)")),
     };
+    let cuda_available = notice == "null";
     let default_device = match &server.default_device {
         DeviceChoice::Auto => "auto",
         DeviceChoice::Cpu => "cpu",
         DeviceChoice::Cuda(_) => "cuda",
     };
     let body = format!(
-        "{{\"cpu\":{{\"cores\":{cores}}},\"gpus\":[{gpus}],\"cuda_error\":{cuda_error},\"default_device\":{}}}",
+        "{{\"cpu\":{{\"cores\":{cores}}},\"gpus\":[{gpus}],\"cuda_available\":{cuda_available},\"notice\":{notice},\"default_device\":{}}}",
         quote(default_device)
     );
     respond_json(stream, 200, &body);
@@ -687,7 +755,50 @@ fn events(stream: &mut TcpStream, job: &Job) {
     }
 }
 
-fn download(stream: &mut TcpStream, job: &Job, path: &Path, stem: &str) {
+/// Parses a single HTTP byte range against a file length.
+/// Returns the inclusive (start, end) to serve, or Err for a
+/// range that cannot be satisfied (answered 416). Browsers need
+/// this to seek inside the stem players.
+fn parse_range(header: &str, length: u64) -> Result<(u64, u64), ()> {
+    let spec = header.trim().strip_prefix("bytes=").ok_or(())?;
+    if spec.contains(',') || length == 0 {
+        return Err(());
+    }
+    let (first, last) = spec.split_once('-').ok_or(())?;
+    let (first, last) = (first.trim(), last.trim());
+    if first.is_empty() {
+        // Suffix range: the last N bytes.
+        let suffix: u64 = last.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = length.saturating_sub(suffix);
+        return Ok((start, length - 1));
+    }
+    let start: u64 = first.parse().map_err(|_| ())?;
+    if start >= length {
+        return Err(());
+    }
+    let end = if last.is_empty() {
+        length - 1
+    } else {
+        let end: u64 = last.parse().map_err(|_| ())?;
+        if end < start {
+            return Err(());
+        }
+        end.min(length - 1)
+    };
+    Ok((start, end))
+}
+
+fn download(
+    stream: &mut TcpStream,
+    job: &Job,
+    path: &Path,
+    stem: &str,
+    range: Option<&str>,
+    head_only: bool,
+) {
     let status = job.state.lock().unwrap().status;
     if status != "done" {
         respond_error(stream, 409, &format!("job is {status}"));
@@ -699,13 +810,37 @@ fn download(stream: &mut TcpStream, job: &Job, path: &Path, stem: &str) {
     };
     let length = file.metadata().map(|m| m.len()).unwrap_or(0);
     let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {length}\r\nContent-Disposition: attachment; filename=\"{filename}\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    let (start, end, partial) = match range {
+        None => (0, length.saturating_sub(1), false),
+        Some(header) => match parse_range(header, length) {
+            Ok((start, end)) => (start, end, true),
+            Err(()) => {
+                let head = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{length}\r\nContent-Length: 0\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+        },
+    };
+    let count = if length == 0 { 0 } else { end - start + 1 };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: audio/wav\r\nContent-Length: {count}\r\nAccept-Ranges: bytes\r\nContent-Disposition: inline; filename=\"{filename}\"\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        if partial { 206 } else { 200 },
+        if partial { "Partial Content" } else { "OK" },
     );
-    if stream.write_all(head.as_bytes()).is_err() {
+    if partial {
+        head.push_str(&format!("Content-Range: bytes {start}-{end}/{length}\r\n"));
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err() || head_only {
+        let _ = stream.flush();
         return;
     }
-    let _ = std::io::copy(&mut file, stream);
+    if file.seek(SeekFrom::Start(start)).is_ok() {
+        let _ = std::io::copy(&mut file.take(count), stream);
+    }
     let _ = stream.flush();
 }
 
@@ -729,5 +864,21 @@ mod tests {
         assert_eq!(query["filename"], "my song.mp3");
         assert_eq!(query["policy"], "both");
         assert_eq!(query["device"], "cuda:0");
+    }
+
+    #[test]
+    fn byte_ranges_parse_for_seeking() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Ok((0, 99)));
+        assert_eq!(parse_range("bytes=500-", 1000), Ok((500, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Ok((900, 999)));
+        assert_eq!(parse_range("bytes=-5000", 1000), Ok((0, 999)));
+        assert_eq!(parse_range("bytes=900-5000", 1000), Ok((900, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), Err(()));
+        assert_eq!(parse_range("bytes=500-499", 1000), Err(()));
+        assert_eq!(parse_range("bytes=-0", 1000), Err(()));
+        assert_eq!(parse_range("bytes=0-1,5-6", 1000), Err(()));
+        assert_eq!(parse_range("items=0-1", 1000), Err(()));
+        assert_eq!(parse_range("bytes=abc-", 1000), Err(()));
+        assert_eq!(parse_range("bytes=0-", 0), Err(()));
     }
 }

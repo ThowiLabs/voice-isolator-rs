@@ -73,11 +73,13 @@ OPTIONS:
         --threads <n>         Worker threads per file (default: all
                               cores divided by --jobs)
         --device <name>       auto (default), cpu, cuda, cuda:N or
-                              cuda:N,M. Auto and cuda use every
-                              supported CUDA GPU (compute capability
-                              7.5+) when the NVIDIA driver is present
-                              and fall back to CPU otherwise, with
-                              a warning. Windows are queued across
+                              cuda:N,M. Auto uses every supported
+                              CUDA GPU (compute capability 7.5+) when
+                              the NVIDIA driver is present and uses
+                              CPU otherwise (a normal state, not an
+                              error). Explicit cuda requires a
+                              supported GPU and fails clearly without
+                              one. Windows are queued across
                               GPUs; parallel windows per GPU scale
                               with VRAM. The devices actually used
                               are reported in --json events
@@ -847,18 +849,52 @@ impl Reporter {
     }
 }
 
-/// Resolves --device into executor slots. Any CUDA problem (no
-/// driver, no supported GPU, module or allocation failure) falls
-/// back to CPU with a warning that is printed and reported in
-/// --json; the run never fails just because the GPU path did.
+pub(crate) struct ResolvedDevices {
+    pub specs: Vec<SlotSpec>,
+    pub label: String,
+    pub warning: Option<String>,
+    pub notice: Option<String>,
+}
+
+/// Only an explicit CUDA request may fail for lack of a GPU.
+/// Auto without a GPU is a normal CPU run, never an error.
+pub(crate) fn no_gpu_is_error(choice: &DeviceChoice) -> bool {
+    matches!(choice, DeviceChoice::Cuda(_))
+}
+
+pub(crate) fn no_gpu_message(detail: &str) -> String {
+    format!(
+        "CUDA requested but no supported GPU is available ({detail}); use --device auto or --device cpu"
+    )
+}
+
+/// Resolves --device into executor slots. Auto uses CUDA when a
+/// supported GPU works and CPU otherwise, with a neutral notice
+/// when no GPU exists. Explicit CUDA fails clearly in that case.
 pub(crate) fn resolve_devices(
     choice: &DeviceChoice,
     model: &Model,
     jobs: usize,
-) -> (Vec<SlotSpec>, String, Option<String>) {
-    let cpu = |warning: Option<String>| (cpu_specs(jobs), "cpu".to_string(), warning);
+) -> Result<ResolvedDevices, String> {
+    let cpu = |label: &str, warning: Option<String>, notice: Option<String>| ResolvedDevices {
+        specs: cpu_specs(jobs),
+        label: label.to_string(),
+        warning,
+        notice,
+    };
+    let no_gpu = |detail: String| -> Result<ResolvedDevices, String> {
+        if no_gpu_is_error(choice) {
+            Err(no_gpu_message(&detail))
+        } else {
+            Ok(cpu(
+                "cpu (no GPU found)",
+                None,
+                Some("CPU (no GPU found)".to_string()),
+            ))
+        }
+    };
     let wanted: Option<Vec<usize>> = match choice {
-        DeviceChoice::Cpu => return cpu(None),
+        DeviceChoice::Cpu => return Ok(cpu("cpu", None, None)),
         DeviceChoice::Auto => None,
         // Empty list (plain "cuda") means every supported GPU.
         DeviceChoice::Cuda(indices) if indices.is_empty() => None,
@@ -866,7 +902,7 @@ pub(crate) fn resolve_devices(
     };
     let gpus = match probe_gpus() {
         Ok(gpus) => gpus,
-        Err(e) => return cpu(Some(format!("CUDA unavailable ({e}); using CPU"))),
+        Err(e) => return no_gpu(format!("CUDA unavailable: {e}")),
     };
     let picked: Vec<_> = gpus
         .iter()
@@ -886,10 +922,14 @@ pub(crate) fn resolve_devices(
                 )
             })
             .collect();
-        return cpu(Some(format!(
-            "no supported CUDA GPU (need compute capability 7.5+; found {}); using CPU",
+        let found = if seen.is_empty() {
+            "none".to_string()
+        } else {
             seen.join(", ")
-        )));
+        };
+        return no_gpu(format!(
+            "need compute capability 7.5+; found {found}"
+        ));
     }
     // One engine per GPU (weights uploaded once per GPU) and
     // parallel window slots scaled by VRAM: a slot measured
@@ -927,17 +967,27 @@ pub(crate) fn resolve_devices(
         }
     }
     if specs.is_empty() {
-        return cpu(Some(format!(
-            "CUDA setup failed ({}); using CPU",
-            warnings.join("; ")
-        )));
+        let detail = format!("CUDA setup failed ({})", warnings.join("; "));
+        if no_gpu_is_error(choice) {
+            return Err(no_gpu_message(&detail));
+        }
+        return Ok(cpu(
+            "cpu",
+            Some(format!("{detail}; using CPU")),
+            None,
+        ));
     }
     let warning = if warnings.is_empty() {
         None
     } else {
         Some(warnings.join("; "))
     };
-    (specs, labels.join(" + "), warning)
+    Ok(ResolvedDevices {
+        specs,
+        label: labels.join(" + "),
+        warning,
+        notice: None,
+    })
 }
 
 fn run(args: Args) -> i32 {
@@ -984,7 +1034,12 @@ fn run(args: Args) -> i32 {
         eprintln!("model: {} ({})", model_path.display(), model.format());
     }
 
-    let (specs, device_label, device_warning) = resolve_devices(&args.device, &model, jobs);
+    let resolved = match resolve_devices(&args.device, &model, jobs) {
+        Ok(resolved) => resolved,
+        Err(message) => return fail(message),
+    };
+    let (specs, device_label, device_warning) =
+        (resolved.specs, resolved.label, resolved.warning);
     if let Some(warning) = &device_warning {
         eprintln!("warning: {warning}");
     }
@@ -1205,6 +1260,15 @@ mod tests {
         }
         assert!(parse(&["serve", "--port", "0"]).is_err());
         assert!(parse(&["serve", "--nope"]).is_err());
+    }
+
+    #[test]
+    fn auto_without_gpu_is_not_an_error() {
+        assert!(!no_gpu_is_error(&DeviceChoice::Auto));
+        assert!(!no_gpu_is_error(&DeviceChoice::Cpu));
+        assert!(no_gpu_is_error(&DeviceChoice::Cuda(vec![])));
+        assert!(no_gpu_is_error(&DeviceChoice::Cuda(vec![0])));
+        assert!(no_gpu_message("none").contains("--device auto"));
     }
 
     #[test]

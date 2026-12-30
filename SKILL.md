@@ -17,8 +17,9 @@ voice-isolator-rs serve                        # web UI + API, :8765
   OGG/Vorbis, AIFF, ALAC/CAF, any sample rate or length (streaming,
   roughly constant memory, checkpoint/`--resume` for long runs).
 - `--policy foreground|both`, `--device auto|cpu|cuda|cuda:N[,M]`
-  (auto uses every supported GPU, CC 7.5+, falls back to CPU with a
-  warning), `--batch`, `--threads`, `--jobs`, `--overlap`,
+  (auto uses every supported GPU, CC 7.5+, and uses CPU when
+  none exists, which is a normal state; explicit cuda errors
+  without a GPU), `--batch`, `--threads`, `--jobs`, `--overlap`,
   `--output-format auto|float32|pcm16`.
 - `--json` prints JSON-lines events with percent and ETA; exit
   codes 0 ok, 1 any file failed, 2 usage error.
