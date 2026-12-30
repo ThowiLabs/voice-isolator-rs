@@ -760,6 +760,17 @@ pub mod avx2 {
     #[allow(clippy::wildcard_imports)]
     use std::arch::x86_64::*;
 
+    /// Reciprocal via rcp + one Newton step (about 1 ulp), much
+    /// cheaper than divps on Haswell.
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn rcp_ps(x: __m256) -> __m256 {
+        unsafe {
+            let y = _mm256_rcp_ps(x);
+            _mm256_mul_ps(y, _mm256_fnmadd_ps(x, y, _mm256_set1_ps(2.0)))
+        }
+    }
+
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     pub unsafe fn exp_ps(x: __m256) -> __m256 {
@@ -770,9 +781,9 @@ pub mod avx2 {
             let k = _mm256_sub_ps(_mm256_add_ps(y, magic), magic);
             let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.42860677e-6),
                         _mm256_fnmadd_ps(k, _mm256_set1_ps(0.693145751953125), x));
-            // exp(r), degree-6 Horner
-            let mut p = _mm256_set1_ps(1.0 / 720.0);
-            p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 120.0));
+            // exp(r), degree-5 Horner; |r| <= ln(2)/2 so the
+            // dropped term is below 2.3e-6 relative.
+            let mut p = _mm256_set1_ps(1.0 / 120.0);
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 24.0));
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0 / 6.0));
             p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5));
@@ -803,7 +814,7 @@ pub mod avx2 {
             let m = _mm256_blendv_ps(m, _mm256_mul_ps(m, _mm256_set1_ps(0.5)), gt);
             let e = _mm256_add_epi32(e, _mm256_and_si256(_mm256_castps_si256(gt), _mm256_set1_epi32(1)));
             let one = _mm256_set1_ps(1.0);
-            let s = _mm256_div_ps(_mm256_sub_ps(m, one), _mm256_add_ps(m, one));
+            let s = _mm256_mul_ps(_mm256_sub_ps(m, one), unsafe { rcp_ps(_mm256_add_ps(m, one)) });
             let s2 = _mm256_mul_ps(s, s);
             let mut p = _mm256_set1_ps(1.0 / 9.0);
             p = _mm256_fmadd_ps(p, s2, _mm256_set1_ps(1.0 / 7.0));
@@ -822,8 +833,7 @@ pub mod avx2 {
         unsafe {
             let s = _mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2));
             let ax = _mm256_and_ps(s, _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff)));
-            let t = _mm256_div_ps(_mm256_set1_ps(1.0),
-                _mm256_fmadd_ps(_mm256_set1_ps(0.3275911), ax, _mm256_set1_ps(1.0)));
+            let t = rcp_ps(_mm256_fmadd_ps(_mm256_set1_ps(0.3275911), ax, _mm256_set1_ps(1.0)));
             let mut poly = _mm256_set1_ps(1.061405429);
             poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(-1.453152027));
             poly = _mm256_fmadd_ps(poly, t, _mm256_set1_ps(1.421413741));
@@ -848,7 +858,7 @@ pub mod avx2 {
     unsafe fn silu_ps(x: __m256) -> __m256 {
         unsafe {
             let e = exp_ps(_mm256_mul_ps(_mm256_set1_ps(-1.0), x));
-            _mm256_div_ps(x, _mm256_add_ps(_mm256_set1_ps(1.0), e))
+            _mm256_mul_ps(x, rcp_ps(_mm256_add_ps(_mm256_set1_ps(1.0), e)))
         }
     }
 
