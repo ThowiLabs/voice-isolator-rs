@@ -56,6 +56,20 @@
         background:#232c37; color:var(--text); text-decoration:none; font-size:14px;
         border:1px solid var(--line); }
   .dl:hover { border-color:var(--accent); }
+
+  .secondary { background:#232c37; color:var(--text); border:1px solid var(--line); }
+  .secondary:hover:not(:disabled) { border-color:var(--accent); }
+  #recPanel { display:none; margin-top:14px; }
+  .recRow { display:flex; align-items:center; gap:12px; }
+  .recDot { width:14px; height:14px; border-radius:50%; background:var(--err);
+            flex:none; animation:pulse 1.1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity:.25; } }
+  #recTime { font-variant-numeric:tabular-nums; font-size:18px; font-weight:650; }
+  .level { flex:1; height:10px; background:#0d1116; border-radius:99px; overflow:hidden; }
+  .level > div { height:100%; width:0%; background:var(--ok); transition:width .08s linear; }
+  #recPreview { display:none; margin-top:14px; }
+  .btnRow { display:flex; gap:12px; }
+  .btnRow button { flex:1; }
   #devices { margin-top:16px; color:var(--muted); font-size:13px; text-align:center; }
 </style>
 </head>
@@ -85,6 +99,23 @@
           <option value="cpu">CPU</option>
         </select>
       </label>
+    </div>
+
+    <button id="record" class="secondary" type="button">Record with microphone</button>
+    <div id="recPanel">
+      <div class="recRow">
+        <span class="recDot" aria-hidden="true"></span>
+        <span id="recTime">0:00</span>
+        <div class="level" aria-hidden="true"><div id="recLevel"></div></div>
+      </div>
+      <button id="recStop" type="button">Stop recording</button>
+    </div>
+    <div id="recPreview">
+      <audio id="recPlayer" controls preload="metadata"></audio>
+      <div class="btnRow">
+        <button id="recUse" type="button">Use this recording</button>
+        <button id="recDiscard" class="secondary" type="button">Discard</button>
+      </div>
     </div>
     <button id="start" disabled>Isolate voice</button>
     <div id="notice" role="status"></div>
@@ -241,6 +272,85 @@ async function start() {
   events.onerror = () => { /* EventSource retries; terminal states close it. */ };
 }
 $("start").addEventListener("click", start);
+
+let rec = null;
+function encodeWavPcm16(chunks, sampleRate) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const buffer = new ArrayBuffer(44 + total * 2);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF"); view.setUint32(4, 36 + total * 2, true);
+  writeStr(8, "WAVEfmt "); view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeStr(36, "data"); view.setUint32(40, total * 2, true);
+  let off = 44;
+  for (const c of chunks) for (let i = 0; i < c.length; i++) {
+    const s = Math.max(-1, Math.min(1, c[i]));
+    view.setInt16(off, s < 0 ? s * 32768 : s * 32767, true); off += 2;
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+async function startRecording() {
+  showError(""); showNotice("");
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showError("Microphone recording needs a secure context. Browsers allow it on http://127.0.0.1 and https, but usually block it on plain HTTP over the LAN. Open this page on the machine running serve, or upload a file instead.");
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    showError(e && e.name === "NotAllowedError"
+      ? "Microphone permission was denied. Allow microphone access for this site in the browser and try again."
+      : "Could not open the microphone: " + (e && e.message ? e.message : e));
+    return;
+  }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  const source = ctx.createMediaStreamSource(stream);
+  const processor = ctx.createScriptProcessor(4096, 1, 1);
+  const chunks = [], startedAt = performance.now();
+  processor.onaudioprocess = e => {
+    const data = e.inputBuffer.getChannelData(0);
+    chunks.push(new Float32Array(data));
+    let peak = 0;
+    for (let i = 0; i < data.length; i += 16) peak = Math.max(peak, Math.abs(data[i]));
+    $("recLevel").style.width = Math.min(100, peak * 140) + "%";
+  };
+  source.connect(processor); processor.connect(ctx.destination);
+  rec = { stream, ctx, source, processor, chunks, timer: setInterval(() => {
+    $("recTime").textContent = fmtClock((performance.now() - startedAt) / 1000);
+  }, 250) };
+  $("recTime").textContent = "0:00";
+  $("recPanel").style.display = "block";
+  $("recPreview").style.display = "none";
+  $("record").disabled = true;
+}
+function stopRecording() {
+  if (!rec) return;
+  clearInterval(rec.timer);
+  rec.processor.disconnect(); rec.source.disconnect();
+  rec.stream.getTracks().forEach(track => track.stop());
+  const blob = encodeWavPcm16(rec.chunks, rec.ctx.sampleRate);
+  rec.ctx.close();
+  rec = null;
+  $("recPanel").style.display = "none";
+  $("record").disabled = false;
+  const file = new File([blob], "recording.wav", { type: "audio/wav" });
+  $("recPlayer").src = URL.createObjectURL(blob);
+  $("recPreview").style.display = "block";
+  $("recUse").onclick = () => { pick(file); showNotice("Recording ready. Choose the policy and device, then isolate the voice."); };
+  $("recDiscard").onclick = () => {
+    $("recPreview").style.display = "none";
+    $("recPlayer").removeAttribute("src");
+    if (chosen && chosen.name === "recording.wav") pick(null);
+  };
+}
+$("record").addEventListener("click", startRecording);
+$("recStop").addEventListener("click", stopRecording);
+
 
 fetch("/api/devices").then(r => r.json()).then(d => {
   const gpus = d.gpus.filter(g => g.supported)

@@ -254,14 +254,14 @@ dependencies = [
 
 [[package]]
 name = "voice-isolator-cli"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "voice-isolator-core",
 ]
 
 [[package]]
 name = "voice-isolator-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "symphonia",
 ]

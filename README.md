@@ -65,7 +65,13 @@ Drop a recording in the browser (or click to choose), pick the
 voice policy and device, and watch a live waveform animation with
 real percent, elapsed and ETA while it processes. When it finishes
 you can play the voice and background stems in the page and
-download each WAV.
+download each WAV. You can also record straight from the browser
+microphone: the page captures PCM, encodes a WAV in the browser
+and sends it through the same job flow, with a live level meter,
+preview and discard before processing. Microphone access needs a
+secure context: browsers allow it on `http://127.0.0.1` and
+`https`, but usually block it on plain HTTP over the LAN, so
+record on the machine running `serve` or upload a file instead.
 
 The API underneath, for scripts and agents:
 
