@@ -351,7 +351,6 @@ impl Model {
 struct Scratch {
     a: Vec<f32>,
     b: Vec<f32>,
-    c: Vec<f32>,
     d: Vec<f32>,
     e: Vec<f32>,
     f: Vec<f32>,
@@ -367,7 +366,6 @@ impl Scratch {
         Scratch {
             a: make(4),
             b: make(2),
-            c: make(2),
             d: make(2),
             e: make(1),
             f: make(1),
@@ -633,12 +631,26 @@ impl Model {
         } else {
             x
         };
+        // xz stays packed in scratch.a: x is the first inner columns
+        // of each row, z the second half. Conv, x_proj and the scan
+        // read it with a 2*inner stride instead of copying halves out.
         layer.in_proj.forward(input, tokens, Activation::None, &mut scratch.a[..tokens * 2 * inner]);
-        copy_columns(&scratch.a[..tokens * 2 * inner], tokens, 2 * inner, 0, inner, &mut scratch.b[..tokens * inner]);
-        copy_columns(&scratch.a[..tokens * 2 * inner], tokens, 2 * inner, inner, inner, &mut scratch.c[..tokens * inner]);
-        kernels::conv_silu(&mut scratch.b[..tokens * inner], rows, seq, inner, &layer.conv_w_t, &layer.conv_bias);
+        kernels::conv_silu(&mut scratch.a[..tokens * 2 * inner], rows, seq, inner, 2 * inner, &layer.conv_w_t, &layer.conv_bias);
         let xbc_width = dt_rank + 2 * state;
-        layer.x_proj.forward(&scratch.b[..tokens * inner], tokens, Activation::None, &mut scratch.small[..tokens * xbc_width]);
+        kernels::gemm_packed(
+            &scratch.a[..tokens * 2 * inner],
+            (2 * inner) as isize,
+            1,
+            tokens,
+            &layer.x_proj.pw,
+            1.0,
+            None,
+            Activation::None,
+            &mut scratch.small[..tokens * xbc_width],
+            xbc_width,
+            true,
+            None,
+        );
         // delta = softplus(dt @ dt_proj^T + bias), dt is the first
         // dt_rank columns of xbc.
         kernels::gemm_packed(
@@ -667,26 +679,27 @@ impl Model {
             state,
             &mut bc[tokens * state..2 * tokens * state],
         );
-        // Scan into scratch.a (xz is dead by now).
+        // Scan into scratch.b, reading x/z strided from scratch.a.
         kernels::selective_scan(
-            &scratch.b[..tokens * inner],
+            &scratch.a[..tokens * 2 * inner],
             &scratch.d[..tokens * inner],
             &scratch.small[bc_at..bc_at + tokens * state],
             &scratch.small[bc_at + tokens * state..bc_at + 2 * tokens * state],
-            &scratch.c[..tokens * inner],
+            &scratch.a[inner..tokens * 2 * inner],
             &layer.a_t,
             &layer.d,
             rows,
             seq,
             inner,
             state,
-            &mut scratch.a[..tokens * inner],
+            2 * inner,
+            &mut scratch.b[..tokens * inner],
         );
         if reverse {
-            layer.out_proj.forward(&scratch.a[..tokens * inner], tokens, Activation::None, &mut scratch.e[..tokens * width]);
+            layer.out_proj.forward(&scratch.b[..tokens * inner], tokens, Activation::None, &mut scratch.e[..tokens * width]);
             flip_seq(&scratch.e[..tokens * width], rows, seq, width, out);
         } else {
-            layer.out_proj.forward(&scratch.a[..tokens * inner], tokens, Activation::None, out);
+            layer.out_proj.forward(&scratch.b[..tokens * inner], tokens, Activation::None, out);
         }
     }
 

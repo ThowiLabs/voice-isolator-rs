@@ -56,7 +56,7 @@ fn main() {
     let d = fill(ch, 8);
     let mut y = vec![0f32; rows * seq * ch];
     let t = Instant::now();
-    selective_scan(&u, &delta, &b, &c, &z, &a_t, &d, rows, seq, ch, state, &mut y);
+    selective_scan(&u, &delta, &b, &c, &z, &a_t, &d, rows, seq, ch, state, ch, &mut y);
     let dt = t.elapsed().as_secs_f64();
     println!("SCAN rows={rows} seq={seq} ch={ch}: {:.3}s checksum={:.3}", dt, y.iter().step_by(9973).sum::<f32>());
 

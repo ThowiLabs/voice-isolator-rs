@@ -619,6 +619,7 @@ pub fn selective_scan(
     seq: usize,
     channels: usize,
     state: usize,
+    stride: usize,
     y: &mut [f32],
 ) {
     let uptr = u.as_ptr() as usize;
@@ -634,17 +635,17 @@ pub fn selective_scan(
             // SAFETY: row slices of every input are valid and disjoint
             // from y.
             unsafe {
-                let u_row = std::slice::from_raw_parts((uptr as *const f32).add(row * seq * channels), seq * channels);
+                let u_row = std::slice::from_raw_parts((uptr as *const f32).add(row * seq * stride), seq * stride);
                 let d_row = std::slice::from_raw_parts((dptr as *const f32).add(row * seq * channels), seq * channels);
-                let z_row = std::slice::from_raw_parts((zptr as *const f32).add(row * seq * channels), seq * channels);
+                let z_row = std::slice::from_raw_parts((zptr as *const f32).add(row * seq * stride), seq * stride);
                 let b_row = std::slice::from_raw_parts((bptr as *const f32).add(row * seq * state), seq * state);
                 let c_row = std::slice::from_raw_parts((cptr as *const f32).add(row * seq * state), seq * state);
                 #[cfg(target_arch = "x86_64")]
                 if has_avx2() && state == 16 && channels % 8 == 0 {
-                    avx2::scan_row(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, yrow);
+                    avx2::scan_row(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, stride, yrow);
                     continue;
                 }
-                scan_row_scalar(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, state, yrow);
+                scan_row_scalar(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, state, stride, yrow);
             }
         }
     });
@@ -662,6 +663,7 @@ fn scan_row_scalar(
     seq: usize,
     channels: usize,
     state: usize,
+    stride: usize,
     y: &mut [f32],
 ) {
     let mut h = vec![0.0f32; channels * state];
@@ -671,7 +673,7 @@ fn scan_row_scalar(
         for ch in 0..channels {
             let idx = t * channels + ch;
             let step = delta[idx];
-            let x = u[idx];
+            let x = u[t * stride + ch];
             let drive = step * x;
             let mut out = x * d[ch];
             for n in 0..state {
@@ -680,7 +682,7 @@ fn scan_row_scalar(
                 h[ch * state + n] = hv;
                 out += hv * ct[n];
             }
-            y[idx] = out * silu(z[idx]);
+            y[idx] = out * silu(z[t * stride + ch]);
         }
     }
 }
@@ -688,34 +690,34 @@ fn scan_row_scalar(
 /// Causal depthwise conv (kernel 4) + SiLU, in place on u[rows, seq,
 /// channels]. conv_w_t is [4, channels] (tap-major), bias [channels].
 /// out[t] = silu(bias + sum_j w[j] * u[t-3+j]), u[<0] = 0.
-pub fn conv_silu(u: &mut [f32], rows: usize, seq: usize, channels: usize, conv_w_t: &[f32], bias: &[f32]) {
-    parallel_rows(u, seq * channels, |chunk, _| {
-        let count = chunk.len() / (seq * channels);
+pub fn conv_silu(u: &mut [f32], rows: usize, seq: usize, channels: usize, stride: usize, conv_w_t: &[f32], bias: &[f32]) {
+    parallel_rows(u, seq * stride, |chunk, _| {
+        let count = chunk.len() / (seq * stride);
         for r in 0..count {
-            let row = &mut chunk[r * seq * channels..(r + 1) * seq * channels];
+            let row = &mut chunk[r * seq * stride..(r + 1) * seq * stride];
             #[cfg(target_arch = "x86_64")]
             if has_avx2() && channels % 8 == 0 {
                 // SAFETY: checked AVX2+FMA above.
-                unsafe { avx2::conv_silu_row(row, seq, channels, conv_w_t, bias) };
+                unsafe { avx2::conv_silu_row(row, seq, channels, stride, conv_w_t, bias) };
                 continue;
             }
-            conv_silu_row_scalar(row, seq, channels, conv_w_t, bias);
+            conv_silu_row_scalar(row, seq, channels, stride, conv_w_t, bias);
         }
     });
     let _ = rows;
 }
 
-fn conv_silu_row_scalar(u: &mut [f32], seq: usize, channels: usize, w: &[f32], bias: &[f32]) {
+fn conv_silu_row_scalar(u: &mut [f32], seq: usize, channels: usize, stride: usize, w: &[f32], bias: &[f32]) {
     let mut prev = vec![0.0f32; 3 * channels];
     for t in 0..seq {
-        let cur: Vec<f32> = u[t * channels..(t + 1) * channels].to_vec();
+        let cur: Vec<f32> = u[t * stride..t * stride + channels].to_vec();
         for ch in 0..channels {
             let acc = bias[ch]
                 + w[ch] * prev[ch]
                 + w[channels + ch] * prev[channels + ch]
                 + w[2 * channels + ch] * prev[2 * channels + ch]
                 + w[3 * channels + ch] * cur[ch];
-            u[t * channels + ch] = silu(acc);
+            u[t * stride + ch] = silu(acc);
         }
         prev.copy_within(channels..3 * channels, 0);
         prev[2 * channels..3 * channels].copy_from_slice(&cur);
@@ -1061,6 +1063,7 @@ pub mod avx2 {
         d: &[f32],
         seq: usize,
         channels: usize,
+        stride: usize,
         y: &mut [f32],
     ) {
         unsafe {
@@ -1071,7 +1074,7 @@ pub mod avx2 {
                 for t in 0..seq {
                     let idx = t * channels + cb;
                     let step = _mm256_loadu_ps(delta.as_ptr().add(idx));
-                    let x = _mm256_loadu_ps(u.as_ptr().add(idx));
+                    let x = _mm256_loadu_ps(u.as_ptr().add(t * stride + cb));
                     let drive = _mm256_mul_ps(step, x);
                     let mut out = _mm256_mul_ps(x, dv);
                     for n in 0..16 {
@@ -1082,7 +1085,7 @@ pub mod avx2 {
                         let cv = _mm256_set1_ps(c[t * 16 + n]);
                         out = _mm256_fmadd_ps(h[n], cv, out);
                     }
-                    let zv = _mm256_loadu_ps(z.as_ptr().add(idx));
+                    let zv = _mm256_loadu_ps(z.as_ptr().add(t * stride + cb));
                     out = _mm256_mul_ps(out, silu_ps(zv));
                     _mm256_storeu_ps(y.as_mut_ptr().add(idx), out);
                 }
@@ -1097,6 +1100,7 @@ pub mod avx2 {
         u: &mut [f32],
         seq: usize,
         channels: usize,
+        stride: usize,
         w: &[f32],
         bias: &[f32],
     ) {
@@ -1104,7 +1108,7 @@ pub mod avx2 {
             let mut prev = vec![0.0f32; 3 * channels];
             let mut cur = vec![0.0f32; channels];
             for t in 0..seq {
-                cur.copy_from_slice(&u[t * channels..(t + 1) * channels]);
+                cur.copy_from_slice(&u[t * stride..t * stride + channels]);
                 let mut cb = 0;
                 while cb < channels {
                     let mut acc = _mm256_loadu_ps(bias.as_ptr().add(cb));
@@ -1117,7 +1121,7 @@ pub mod avx2 {
                         let wv = _mm256_loadu_ps(w.as_ptr().add(tap * channels + cb));
                         acc = _mm256_fmadd_ps(wv, _mm256_loadu_ps(src), acc);
                     }
-                    _mm256_storeu_ps(u.as_mut_ptr().add(t * channels + cb), silu_ps(acc));
+                    _mm256_storeu_ps(u.as_mut_ptr().add(t * stride + cb), silu_ps(acc));
                     cb += 8;
                 }
                 prev.copy_within(channels..3 * channels, 0);
@@ -1236,7 +1240,7 @@ mod tests {
         let a_t: Vec<f32> = (0..state * ch).map(|i| -((i / ch) as f32 + 1.0)).collect();
         let d = fill(ch, 10);
         let mut y = vec![0.0f32; rows * seq * ch];
-        selective_scan(&u, &delta, &b, &c, &z, &a_t, &d, rows, seq, ch, state, &mut y);
+        selective_scan(&u, &delta, &b, &c, &z, &a_t, &d, rows, seq, ch, state, ch, &mut y);
         // Independent scalar recurrence for row 0, channel 0.
         let mut h = [0.0f32; 16];
         for t in 0..seq {
