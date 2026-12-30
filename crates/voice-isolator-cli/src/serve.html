@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>voice-isolator-rs</title>
+<style>
+  :root { color-scheme: dark; --bg:#101418; --card:#171d24; --line:#2a333f;
+          --text:#e8edf2; --muted:#93a1b0; --accent:#ff8c42; --accent2:#ffb37a;
+          --ok:#4ade80; --err:#f87171; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display:flex; justify-content:center; padding:32px 16px; }
+  main { width:min(680px, 100%); }
+  h1 { font-size:26px; margin:0 0 4px; letter-spacing:-.02em; }
+  h1 .crab { color:var(--accent); }
+  .sub { color:var(--muted); margin:0 0 24px; font-size:14px; }
+  .card { background:var(--card); border:1px solid var(--line);
+          border-radius:16px; padding:20px; }
+  #drop { border:2px dashed var(--line); border-radius:12px; padding:36px 16px;
+          text-align:center; cursor:pointer; transition:border-color .15s, background .15s; }
+  #drop.over { border-color:var(--accent); background:#1d242e; }
+  #drop strong { display:block; font-size:17px; margin-bottom:4px; }
+  #drop span { color:var(--muted); font-size:13px; }
+  #fileName { margin-top:10px; color:var(--accent2); font-size:14px; word-break:break-all; }
+  .row { display:flex; gap:12px; margin-top:16px; flex-wrap:wrap; }
+  label { flex:1 1 200px; font-size:13px; color:var(--muted); }
+  select { width:100%; margin-top:6px; padding:10px; border-radius:10px;
+           background:#0d1116; color:var(--text); border:1px solid var(--line);
+           font-size:15px; }
+  button { margin-top:18px; width:100%; padding:14px; border:0; border-radius:12px;
+           background:var(--accent); color:#1a1208; font-size:16px; font-weight:650;
+           cursor:pointer; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  #progressCard, #resultCard { margin-top:16px; display:none; }
+  canvas { width:100%; height:96px; display:block; }
+  .bar { height:10px; background:#0d1116; border-radius:99px; overflow:hidden; margin-top:12px; }
+  .bar > div { height:100%; width:0%; border-radius:99px;
+               background:linear-gradient(90deg, var(--accent), var(--accent2));
+               transition:width .4s ease; }
+  .stats { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap;
+           margin-top:10px; font-size:14px; color:var(--muted);
+           font-variant-numeric:tabular-nums; }
+  .stats b { color:var(--text); font-size:20px; }
+  #error { display:none; margin-top:16px; padding:14px; border-radius:12px;
+           background:#2a1717; border:1px solid #5b2b2b; color:#fecaca; font-size:14px; }
+  .stem { margin-top:14px; }
+  .stem h2 { font-size:15px; margin:0 0 8px; }
+  audio { width:100%; }
+  .dl { display:inline-block; margin-top:8px; padding:9px 16px; border-radius:10px;
+        background:#232c37; color:var(--text); text-decoration:none; font-size:14px;
+        border:1px solid var(--line); }
+  .dl:hover { border-color:var(--accent); }
+  #devices { margin-top:16px; color:var(--muted); font-size:13px; text-align:center; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span class="crab">&#129408;</span> voice-isolator-rs</h1>
+  <p class="sub">Isolate the voice from a recording. Runs locally on this machine, CPU or CUDA GPU.</p>
+
+  <section class="card">
+    <div id="drop" role="button" tabindex="0" aria-label="Choose an audio file">
+      <strong>Drop an audio file here</strong>
+      <span>or click to choose &middot; WAV, MP3, M4A, FLAC, OGG, AIFF, ALAC</span>
+      <div id="fileName"></div>
+    </div>
+    <input type="file" id="file" accept="audio/*,.m4a,.flac,.ogg,.aiff,.caf" hidden>
+    <div class="row">
+      <label>Voice policy
+        <select id="policy">
+          <option value="foreground" selected>Main voice only</option>
+          <option value="both">All voices</option>
+        </select>
+      </label>
+      <label>Device
+        <select id="device">
+          <option value="auto" selected>Auto (GPU if available)</option>
+          <option value="cuda">CUDA GPU</option>
+          <option value="cpu">CPU</option>
+        </select>
+      </label>
+    </div>
+    <button id="start" disabled>Isolate voice</button>
+    <div id="error" role="alert"></div>
+  </section>
+
+  <section class="card" id="progressCard" aria-live="polite">
+    <canvas id="wave" width="640" height="96"></canvas>
+    <div class="bar"><div id="barFill"></div></div>
+    <div class="stats">
+      <span><b id="percent">0%</b></span>
+      <span id="windows"></span>
+      <span>elapsed <span id="elapsed">0:00</span></span>
+      <span>remaining <span id="eta">--:--</span></span>
+    </div>
+    <div class="stats"><span id="deviceLine"></span></div>
+  </section>
+
+  <section class="card" id="resultCard">
+    <div class="stem">
+      <h2>Voice</h2>
+      <audio id="voicePlayer" controls preload="metadata"></audio>
+      <a class="dl" id="voiceDownload" download>Download voice WAV</a>
+    </div>
+    <div class="stem">
+      <h2>Background</h2>
+      <audio id="backgroundPlayer" controls preload="metadata"></audio>
+      <a class="dl" id="backgroundDownload" download>Download background WAV</a>
+    </div>
+  </section>
+
+  <p id="devices"></p>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let chosen = null, animating = false, progress = 0;
+
+function fmtClock(seconds) {
+  if (seconds == null || !isFinite(seconds)) return "--:--";
+  const t = Math.round(seconds), h = Math.floor(t / 3600),
+        m = Math.floor(t % 3600 / 60), s = t % 60;
+  return h > 0 ? h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0")
+               : m + ":" + String(s).padStart(2, "0");
+}
+function showError(message) {
+  const box = $("error");
+  box.textContent = message;
+  box.style.display = message ? "block" : "none";
+}
+function pick(file) {
+  chosen = file || null;
+  $("fileName").textContent = chosen
+    ? chosen.name + " (" + (chosen.size / 1048576).toFixed(1) + " MB)" : "";
+  $("start").disabled = !chosen;
+  showError("");
+}
+const drop = $("drop"), input = $("file");
+drop.addEventListener("click", () => input.click());
+drop.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") input.click(); });
+input.addEventListener("change", () => pick(input.files[0]));
+["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.add("over");
+}));
+["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => {
+  e.preventDefault(); drop.classList.remove("over");
+}));
+drop.addEventListener("drop", e => pick(e.dataTransfer.files[0]));
+
+function animateWave() {
+  if (!animating) return;
+  const canvas = $("wave"), ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height, t = performance.now() / 1000;
+  ctx.clearRect(0, 0, w, h);
+  const bars = 56, bw = w / bars;
+  for (let i = 0; i < bars; i++) {
+    const phase = i / bars;
+    const amp = 0.25 + 0.75 * Math.abs(Math.sin(t * 2.6 + phase * 9.0))
+              * (0.35 + 0.65 * Math.abs(Math.sin(t * 0.9 + phase * 3.0)));
+    const bh = Math.max(4, amp * (h - 12) * (0.35 + 0.65 * progress));
+    ctx.fillStyle = phase <= progress ? "#ff8c42" : "#39434f";
+    const x = i * bw + bw * 0.22, y = (h - bh) / 2;
+    ctx.beginPath();
+    ctx.roundRect(x, y, bw * 0.56, bh, 3);
+    ctx.fill();
+  }
+  requestAnimationFrame(animateWave);
+}
+
+async function start() {
+  if (!chosen) return;
+  showError("");
+  $("start").disabled = true;
+  $("resultCard").style.display = "none";
+  $("progressCard").style.display = "block";
+  progress = 0; animating = true; animateWave();
+  $("percent").textContent = "uploading";
+  const params = new URLSearchParams({
+    filename: chosen.name,
+    policy: $("policy").value,
+    device: $("device").value
+  });
+  let job;
+  try {
+    const response = await fetch("/api/jobs?" + params, { method: "POST", body: chosen });
+    job = await response.json();
+    if (!response.ok) throw new Error(job.error || ("HTTP " + response.status));
+  } catch (e) {
+    animating = false;
+    $("progressCard").style.display = "none";
+    $("start").disabled = false;
+    showError("Upload failed: " + e.message);
+    return;
+  }
+  const events = new EventSource("/api/jobs/" + job.id + "/events");
+  events.addEventListener("progress", e => {
+    const data = JSON.parse(e.data);
+    if (data.percent != null) progress = data.percent / 100;
+    $("percent").textContent = data.status === "queued" ? "queued"
+      : (data.percent == null ? "working" : Math.floor(data.percent) + "%");
+    $("barFill").style.width = (progress * 100).toFixed(1) + "%";
+    $("elapsed").textContent = fmtClock(data.elapsed_seconds);
+    $("eta").textContent = fmtClock(data.eta_seconds);
+    $("windows").textContent = data.windows_total
+      ? "window " + data.windows_done + "/" + data.windows_total : "";
+    $("deviceLine").textContent = data.device ? "device: " + data.device : "";
+    if (data.status === "done") {
+      events.close(); animating = false; progress = 1;
+      $("percent").textContent = "100%";
+      $("barFill").style.width = "100%";
+      $("eta").textContent = "0:00";
+      $("voicePlayer").src = data.voice_url;
+      $("backgroundPlayer").src = data.background_url;
+      $("voiceDownload").href = data.voice_url;
+      $("backgroundDownload").href = data.background_url;
+      $("resultCard").style.display = "block";
+      $("start").disabled = false;
+      if (data.warning) showError(data.warning);
+    } else if (data.status === "error") {
+      events.close(); animating = false;
+      $("progressCard").style.display = "none";
+      $("start").disabled = false;
+      showError(data.error || "Processing failed");
+    }
+  });
+  events.onerror = () => { /* EventSource retries; terminal states close it. */ };
+}
+$("start").addEventListener("click", start);
+
+fetch("/api/devices").then(r => r.json()).then(d => {
+  const gpus = d.gpus.filter(g => g.supported)
+    .map(g => g.name + " (" + (g.total_mem_bytes / 1073741824).toFixed(0) + " GiB)");
+  $("devices").textContent = "CPU: " + d.cpu.cores + " cores"
+    + (gpus.length ? " · GPU: " + gpus.join(", ") : " · no supported CUDA GPU detected");
+}).catch(() => {});
+</script>
+</body>
+</html>

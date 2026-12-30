@@ -1,0 +1,91 @@
+name: Release
+
+# Publishes a release from a vX.Y.Z tag, or from a manual dispatch
+# whose version input must match Cargo.toml (the tag is created by
+# the release itself). No prereleases.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, must match Cargo.toml (for example 0.2.0)"
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  create:
+    name: create release
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Resolve tag and validate version
+        id: tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            expected="${GITHUB_REF_NAME#v}"
+          else
+            expected="${INPUT_VERSION#v}"
+          fi
+          if [ "$expected" != "$version" ]; then
+            echo "::error::Release version $expected does not match Cargo.toml version $version. Bump Cargo.toml in a commit before releasing."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Create release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; assets will be replaced."
+          else
+            gh release create "$TAG" \
+              --title "voice-isolator-rs $VERSION" \
+              --target "$GITHUB_SHA" \
+              --notes "Isolate the voice from a recording with a single Rust binary and a compact quantized model, on CPU or NVIDIA CUDA GPUs.
+
+          Each zip is self-contained (binary + \`models/denoiser-q4.viq\`):
+          - \`windows-amd64\`: Windows x86-64, CPU and CUDA.
+          - \`linux-amd64-glibc-cuda\`: Linux x86-64 glibc, CPU and CUDA.
+          - \`linux-amd64-musl-cpu\`: static Linux x86-64, CPU only, runs anywhere.
+          - \`denoiser-q4.viq\`: the mixed-precision quantized model on its own.
+
+          New in this release: \`serve\` subcommand with an embedded web UI and JSON API (live percent/ETA, stem playback and downloads), streaming for recordings of any length, batch processing, native M4A/FLAC/OGG/AIFF/ALAC input, and a multi-GPU CUDA backend with CPU fallback. See the README for usage, benchmarks and the model origin (Inworld Voice Isolator v1.5, Apache-2.0)."
+          fi
+
+  build:
+    needs: create
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.create.outputs.version }}
+      release_tag: ${{ needs.create.outputs.tag }}
+
+  checksums:
+    name: SHA256SUMS
+    needs: [create, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Generate and upload SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.create.outputs.tag }}
+        run: |
+          mkdir assets && cd assets
+          gh release download "$TAG" --pattern '*.zip' --pattern '*.viq'
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber

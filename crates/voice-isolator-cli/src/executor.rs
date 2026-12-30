@@ -76,6 +76,46 @@ impl WindowPool {
         WindowPool { sender, label, slots, in_flight_limit: 1 }
     }
 
+    /// Like `spawn`, but workers own an `Arc<Model>` so the pool
+    /// can outlive any scope (the `serve` server). Workers exit
+    /// when every pool clone is dropped.
+    pub fn spawn_owned(model: Arc<Model>, specs: Vec<SlotSpec>, label: String) -> WindowPool {
+        let (sender, receiver) = channel::<Job>();
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let slots = specs.len().max(1);
+        for spec in specs {
+            let receiver = Arc::clone(&receiver);
+            let model = Arc::clone(&model);
+            std::thread::spawn(move || {
+                let mut cpu_scratch = match &spec {
+                    SlotSpec::Cpu => Some(model.window_scratch()),
+                    SlotSpec::Cuda(_) => None,
+                };
+                let mut spec = spec;
+                loop {
+                    let job = {
+                        let guard = receiver.lock().unwrap();
+                        guard.recv()
+                    };
+                    let job = match job {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    };
+                    let result = match &mut spec {
+                        SlotSpec::Cpu => Ok(model.forward_window(
+                            &job.audio,
+                            job.policy,
+                            cpu_scratch.as_mut().unwrap(),
+                        )),
+                        SlotSpec::Cuda(slot) => slot.forward_window(&job.audio, job.policy),
+                    };
+                    let _ = job.reply.send(result);
+                }
+            });
+        }
+        WindowPool { sender, label, slots, in_flight_limit: 1 }
+    }
+
     pub fn submit(&self, audio: Vec<f32>, policy: Policy) -> Receiver<Result<Vec<f32>, String>> {
         let (reply, receiver) = channel();
         // A dead pool surfaces as a disconnected reply channel,

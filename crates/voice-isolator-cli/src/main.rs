@@ -6,6 +6,7 @@
 
 mod executor;
 mod pipeline;
+mod serve;
 
 use pipeline::{
     process_file, CheckpointMode, FileEvent, FileJob, FileResult, OutputFormatChoice,
@@ -25,14 +26,29 @@ use voice_isolator_core::{
     Policy, Recipe,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HELP: &str = "\
 voice-isolator-rs - isolate the voice from a recording, CPU or CUDA GPU
 
 USAGE:
     voice-isolator-rs <input> [<input> ...] [options]
+    voice-isolator-rs serve [--host <addr>] [--port <n>] [--model <path>]
+                            [--device <name>] [--threads <n>] [--batch <n>]
     voice-isolator-rs convert <denoiser.safetensors> <model.viq> [--recipe mixed|q4|q8|f32] [--json]
+
+SERVE:
+    Starts a local web UI and JSON API (default http://127.0.0.1:8765/).
+    Drop a recording in the browser, watch live percent and ETA, then
+    play and download the voice and background stems. API: POST
+    /api/jobs?filename=<name>&policy=foreground|both&device=auto|cpu|cuda
+    with the raw audio as body, GET /api/jobs/<id>/events (progress
+    server-sent events), GET /api/jobs/<id>/voice and /background,
+    GET /api/health and /api/devices, DELETE /api/jobs/<id>. Uploads
+    are capped at 2 GiB, one file processes at a time (the rest
+    queue), and job files are deleted one hour after completion.
+    --host defaults to 127.0.0.1; binding another address exposes
+    the UI and API to that network and prints a warning.
 
 Input formats, detected by content (not extension): WAV, MP3,
 M4A/AAC/MP4, FLAC, OGG/Vorbis, AIFF, ALAC/CAF. Any sample rate,
@@ -116,6 +132,7 @@ struct Args {
 
 enum Parsed {
     Run(Args),
+    Serve(serve::ServeArgs),
     Convert { input: PathBuf, output: PathBuf, recipe: Recipe, json: bool },
     Help,
     Version,
@@ -257,6 +274,63 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             }
             return Ok(Parsed::Convert { input: positional[0].clone(), output: positional[1].clone(), recipe, json });
         }
+        "serve" => {
+            let mut serve_args = serve::ServeArgs {
+                host: "127.0.0.1".to_string(),
+                port: 8765,
+                model: None,
+                device: DeviceChoice::Auto,
+                threads: 0,
+                batch: 0,
+            };
+            let mut i = 1;
+            while i < argv.len() {
+                let arg = argv[i].clone();
+                let mut value = |name: &str| -> Result<String, String> {
+                    i += 1;
+                    argv.get(i).cloned().ok_or_else(|| usage_error(&format!("{name} needs a value")))
+                };
+                match arg.as_str() {
+                    "--host" => serve_args.host = value("--host")?,
+                    "--port" => {
+                        let v = value("--port")?;
+                        serve_args.port = v
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|n| *n >= 1)
+                            .ok_or_else(|| usage_error("--port needs an integer between 1 and 65535"))?;
+                    }
+                    "--model" => serve_args.model = Some(PathBuf::from(value("--model")?)),
+                    "--device" => {
+                        let v = value("--device")?;
+                        serve_args.device =
+                            DeviceChoice::parse(&v).map_err(|e| usage_error(&e))?;
+                    }
+                    "--threads" => {
+                        let v = value("--threads")?;
+                        serve_args.threads = v
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| *n >= 1)
+                            .ok_or_else(|| usage_error("--threads needs a positive integer"))?;
+                    }
+                    "--batch" => {
+                        let v = value("--batch")?;
+                        serve_args.batch = v
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=64).contains(n))
+                            .ok_or_else(|| usage_error("--batch needs an integer between 1 and 64"))?;
+                    }
+                    "-h" | "--help" => return Ok(Parsed::Help),
+                    other => {
+                        return Err(usage_error(&format!("unknown serve option '{other}'")));
+                    }
+                }
+                i += 1;
+            }
+            return Ok(Parsed::Serve(serve_args));
+        }
         _ => {}
     }
     let mut args = Args {
@@ -365,7 +439,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Run(args))
 }
 
-fn default_model_path() -> Option<PathBuf> {
+pub(crate) fn default_model_path() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -409,7 +483,7 @@ fn fmt_clock(seconds: f64) -> String {
     }
 }
 
-fn eta_seconds(elapsed: f64, fraction: f64) -> Option<f64> {
+pub(crate) fn eta_seconds(elapsed: f64, fraction: f64) -> Option<f64> {
     if fraction > 0.01 && fraction < 1.0 {
         Some(elapsed / fraction - elapsed)
     } else if fraction >= 1.0 {
@@ -777,7 +851,7 @@ impl Reporter {
 /// driver, no supported GPU, module or allocation failure) falls
 /// back to CPU with a warning that is printed and reported in
 /// --json; the run never fails just because the GPU path did.
-fn resolve_devices(
+pub(crate) fn resolve_devices(
     choice: &DeviceChoice,
     model: &Model,
     jobs: usize,
@@ -1061,6 +1135,7 @@ fn main() -> ExitCode {
             ExitCode::from(0)
         }
         Ok(Parsed::Run(args)) => ExitCode::from(run(args) as u8),
+        Ok(Parsed::Serve(args)) => ExitCode::from(serve::run(args) as u8),
         Ok(Parsed::Convert { input, output, recipe, json }) => match convert(&input, &output, recipe, json) {
             Ok(()) => ExitCode::from(0),
             Err(e) => {
@@ -1116,6 +1191,20 @@ mod tests {
         ] {
             assert!(parse(&argv).is_err(), "{argv:?} must be a usage error");
         }
+    }
+
+    #[test]
+    fn serve_args_parse() {
+        match parse(&["serve", "--port", "9000", "--host", "0.0.0.0", "--device", "cpu"]).unwrap() {
+            Parsed::Serve(args) => {
+                assert_eq!(args.port, 9000);
+                assert_eq!(args.host, "0.0.0.0");
+                assert_eq!(args.device, DeviceChoice::Cpu);
+            }
+            _ => panic!("expected serve"),
+        }
+        assert!(parse(&["serve", "--port", "0"]).is_err());
+        assert!(parse(&["serve", "--nope"]).is_err());
     }
 
     #[test]

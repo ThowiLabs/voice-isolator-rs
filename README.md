@@ -19,6 +19,7 @@ voice-isolator-rs clip.flac -o voice.wav --background rest.wav --threads 4
 voice-isolator-rs a.mp3 b.ogg c.wav --out-dir stems/ --jobs 2
 voice-isolator-rs three-hour-talk.wav --resume   # after an interruption
 voice-isolator-rs song.mp3 --device cuda        # every GPU, auto slots
+voice-isolator-rs serve                         # web UI + API on :8765
 ```
 
 Input formats are detected by content, not extension: WAV, MP3,
@@ -49,6 +50,61 @@ grow in `.partial` files beside a `.checkpoint` state file, and
 instead of starting over. A checkpoint that does not match the
 input, model or options is rejected with the differing field
 named. Checkpoints and partials are removed on success.
+
+## Web UI and API (`serve`)
+
+```sh
+voice-isolator-rs serve            # http://127.0.0.1:8765/
+voice-isolator-rs serve --port 9000 --device cuda
+voice-isolator-rs serve --host 0.0.0.0   # expose to your LAN (warns)
+```
+
+`serve` starts a local web UI and JSON API from the same binary;
+the page is embedded, there are no extra files or dependencies.
+Drop a recording in the browser (or click to choose), pick the
+voice policy and device, and watch a live waveform animation with
+real percent, elapsed and ETA while it processes. When it finishes
+you can play the voice and background stems in the page and
+download each WAV.
+
+The API underneath, for scripts and agents:
+
+- `POST /api/jobs?filename=<name>&policy=foreground|both&device=auto|cpu|cuda`
+  with the raw audio file as the request body; returns the job as
+  JSON (`201`).
+- `GET /api/jobs/<id>` job state as JSON: `status`
+  (`queued`/`running`/`done`/`error`), `percent`, `eta_seconds`,
+  `elapsed_seconds`, windows, device actually used, warnings and
+  errors, and stem URLs when done.
+- `GET /api/jobs/<id>/events` the same job JSON as server-sent
+  progress events, updated twice a second until a terminal state.
+- `GET /api/jobs/<id>/voice` and `GET /api/jobs/<id>/background`
+  download the stems (`409` until the job is done).
+- `DELETE /api/jobs/<id>` removes a queued, done or failed job and
+  its files (`409` while running).
+- `GET /api/health` and `GET /api/devices` version, model, CPU
+  cores and detected CUDA GPUs.
+
+Limits, by design: uploads are capped at 2 GiB (duration itself
+streams, so hours of audio are fine), one file processes at a time
+while further uploads queue (windows still run in parallel across
+device slots), and job files live in a temp directory that is
+deleted one hour after completion. The server binds `127.0.0.1` by
+default; `--host 0.0.0.0` exposes the UI and API to your network,
+so anyone who can reach it can upload files and use this machine's
+CPU/GPU. There is no authentication.
+
+## Downloads
+
+Release zips are self-contained (binary plus
+`models/denoiser-q4.viq`):
+
+- `windows-amd64`: Windows x86-64, CPU and CUDA.
+- `linux-amd64-glibc-cuda`: Linux x86-64 glibc, CPU and CUDA.
+- `linux-amd64-musl-cpu`: static Linux x86-64, CPU only.
+- `denoiser-q4.viq`: the quantized model on its own.
+
+`SHA256SUMS` in each release covers every asset.
 
 ## Options
 
