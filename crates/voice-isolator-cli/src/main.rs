@@ -27,7 +27,7 @@ OPTIONS:
         --model <path>        Model file (.viq or denoiser.safetensors).
                               Default: models/denoiser-q4.viq beside the
                               executable, then ./models/denoiser-q4.viq
-        --threads <n>         Worker threads (default: all cores)
+        --threads <n>         Worker threads (default: all cores)\n        --overlap <seconds>   Window overlap (default: 0.5, model config is 2)\n                              Smaller is faster, e.g. 1 or 0.5
         --json                Print run metrics as JSON on stdout
     -h, --help                Show this help
     -V, --version             Show the version
@@ -43,6 +43,7 @@ struct Args {
     background: Option<PathBuf>,
     no_background: bool,
     policy: Policy,
+    overlap: Option<f64>,
     model: Option<PathBuf>,
     threads: usize,
     json: bool,
@@ -100,6 +101,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         background: None,
         no_background: false,
         policy: Policy::Foreground,
+        overlap: Some(0.5),
         model: None,
         threads: 0,
         json: false,
@@ -123,6 +125,16 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                 args.policy = Policy::from_name(&v).map_err(|e| usage_error(&e.to_string()))?;
             }
             "--model" => args.model = Some(PathBuf::from(value("--model")?)),
+            "--overlap" => {
+                let v = value("--overlap")?;
+                let parsed: f64 = v
+                    .parse()
+                    .map_err(|_| usage_error("--overlap needs a number of seconds"))?;
+                if !(0.0..=4.0).contains(&parsed) {
+                    return Err(usage_error("--overlap must be between 0 and 4 seconds"));
+                }
+                args.overlap = Some(parsed);
+            }
             "--threads" => {
                 let v = value("--threads")?;
                 args.threads = v
@@ -225,7 +237,7 @@ fn run(args: Args) -> Result<(), String> {
     let model = Model::load(&model_path).map_err(|e| e.to_string())?;
     let load_seconds = load_start.elapsed().as_secs_f64();
     eprintln!("model: {} ({})", model_path.display(), model.format());
-    let options = IsolateOptions { policy: args.policy, background: !args.no_background };
+    let options = IsolateOptions { policy: args.policy, background: !args.no_background, overlap_seconds: args.overlap };
     let start = Instant::now();
     let stems = model
         .isolate_with_progress(&audio, options, &|done, total| {

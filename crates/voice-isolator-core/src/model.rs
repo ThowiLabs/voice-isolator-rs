@@ -44,11 +44,14 @@ impl Policy {
 pub struct IsolateOptions {
     pub policy: Policy,
     pub background: bool,
+    /// Window overlap in seconds; None uses the model config.
+    /// Smaller overlap renders fewer redundant windows.
+    pub overlap_seconds: Option<f64>,
 }
 
 impl Default for IsolateOptions {
     fn default() -> Self {
-        IsolateOptions { policy: Policy::Foreground, background: true }
+        IsolateOptions { policy: Policy::Foreground, background: true, overlap_seconds: None }
     }
 }
 
@@ -881,10 +884,10 @@ impl Model {
     /// Renders model-rate mono audio in overlapping windows with the
     /// upstream linear crossfade. The last window ends at the clip
     /// end; a clip no longer than one window is a single pass.
-    fn render(&self, audio: &[f32], policy: Policy, progress: &dyn Fn(usize, usize)) -> Vec<f32> {
+    fn render(&self, audio: &[f32], policy: Policy, overlap_seconds: Option<f64>, progress: &dyn Fn(usize, usize)) -> Vec<f32> {
         let sr = self.config.sample_rate as f64;
         let chunk = (self.config.chunk_seconds * sr) as usize;
-        let overlap = ((self.config.overlap_seconds * sr) as usize).min(chunk / 2);
+        let overlap = ((overlap_seconds.unwrap_or(self.config.overlap_seconds) * sr) as usize).min(chunk / 2);
         let n = audio.len();
         let frames = fft::frame_count(chunk.min(n), self.config.hop_length);
         let mut scratch = Scratch::new(self.edges.len() * frames, self.config.width);
@@ -949,7 +952,7 @@ impl Model {
         }
         let model_rate = self.config.sample_rate;
         let at_model_rate = resample(&audio.samples, audio.sample_rate, model_rate);
-        let voice_model = self.render(&at_model_rate, options.policy, progress);
+        let voice_model = self.render(&at_model_rate, options.policy, options.overlap_seconds, progress);
         let mut voice = resample(&voice_model, model_rate, audio.sample_rate);
         voice.resize(audio.samples.len(), 0.0);
         let background = if options.background {
