@@ -247,6 +247,39 @@ pub fn layernorm(x: &[f32], width: usize, weight: &[f32], bias: &[f32], out: &mu
     let _ = rows;
 }
 
+/// out = residual + LayerNorm(x), one pass. `out` may alias
+/// `residual`: each element is read before it is written.
+pub fn layernorm_add(x: &[f32], width: usize, weight: &[f32], bias: &[f32], residual: &[f32], out: &mut [f32]) {
+    let xptr = x.as_ptr() as usize;
+    let rptr = residual.as_ptr() as usize;
+    parallel_rows(out, width, |chunk, first| {
+        let count = chunk.len() / width;
+        for r in 0..count {
+            // SAFETY: rows partition all three buffers identically.
+            let row = unsafe {
+                std::slice::from_raw_parts((xptr as *const f32).add((first + r) * width), width)
+            };
+            let res = unsafe {
+                std::slice::from_raw_parts((rptr as *const f32).add((first + r) * width), width)
+            };
+            let dst = &mut chunk[r * width..(r + 1) * width];
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2() && width % 8 == 0 {
+                // SAFETY: checked AVX2+FMA above.
+                unsafe { avx2::layernorm_add_row(row, weight, bias, res, dst) };
+                continue;
+            }
+            let n = width as f32;
+            let mean = row.iter().sum::<f32>() / n;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+            let inv = 1.0 / (var + 1e-5).sqrt();
+            for i in 0..width {
+                dst[i] = (row[i] - mean) * inv * weight[i] + bias[i] + res[i];
+            }
+        }
+    });
+}
+
 pub fn layernorm_row(x: &[f32], weight: &[f32], bias: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && x.len() % 8 == 0 {
@@ -620,6 +653,7 @@ pub fn selective_scan(
     channels: usize,
     state: usize,
     stride: usize,
+    reverse: bool,
     y: &mut [f32],
 ) {
     let uptr = u.as_ptr() as usize;
@@ -642,10 +676,10 @@ pub fn selective_scan(
                 let c_row = std::slice::from_raw_parts((cptr as *const f32).add(row * seq * state), seq * state);
                 #[cfg(target_arch = "x86_64")]
                 if has_avx2() && state == 16 && channels % 8 == 0 {
-                    avx2::scan_row(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, stride, yrow);
+                    avx2::scan_row(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, stride, reverse, yrow);
                     continue;
                 }
-                scan_row_scalar(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, state, stride, yrow);
+                scan_row_scalar(u_row, d_row, b_row, c_row, z_row, a_t, d, seq, channels, state, stride, reverse, yrow);
             }
         }
     });
@@ -664,10 +698,12 @@ fn scan_row_scalar(
     channels: usize,
     state: usize,
     stride: usize,
+    reverse: bool,
     y: &mut [f32],
 ) {
     let mut h = vec![0.0f32; channels * state];
-    for t in 0..seq {
+    for ti in 0..seq {
+        let t = if reverse { seq - 1 - ti } else { ti };
         let bt = &b[t * state..(t + 1) * state];
         let ct = &c[t * state..(t + 1) * state];
         for ch in 0..channels {
@@ -690,7 +726,7 @@ fn scan_row_scalar(
 /// Causal depthwise conv (kernel 4) + SiLU, in place on u[rows, seq,
 /// channels]. conv_w_t is [4, channels] (tap-major), bias [channels].
 /// out[t] = silu(bias + sum_j w[j] * u[t-3+j]), u[<0] = 0.
-pub fn conv_silu(u: &mut [f32], rows: usize, seq: usize, channels: usize, stride: usize, conv_w_t: &[f32], bias: &[f32]) {
+pub fn conv_silu(u: &mut [f32], rows: usize, seq: usize, channels: usize, stride: usize, reverse: bool, conv_w_t: &[f32], bias: &[f32]) {
     parallel_rows(u, seq * stride, |chunk, _| {
         let count = chunk.len() / (seq * stride);
         for r in 0..count {
@@ -698,18 +734,22 @@ pub fn conv_silu(u: &mut [f32], rows: usize, seq: usize, channels: usize, stride
             #[cfg(target_arch = "x86_64")]
             if has_avx2() && channels % 8 == 0 {
                 // SAFETY: checked AVX2+FMA above.
-                unsafe { avx2::conv_silu_row(row, seq, channels, stride, conv_w_t, bias) };
+                unsafe { avx2::conv_silu_row(row, seq, channels, stride, reverse, conv_w_t, bias) };
                 continue;
             }
-            conv_silu_row_scalar(row, seq, channels, stride, conv_w_t, bias);
+            conv_silu_row_scalar(row, seq, channels, stride, reverse, conv_w_t, bias);
         }
     });
     let _ = rows;
 }
 
-fn conv_silu_row_scalar(u: &mut [f32], seq: usize, channels: usize, stride: usize, w: &[f32], bias: &[f32]) {
+fn conv_silu_row_scalar(u: &mut [f32], seq: usize, channels: usize, stride: usize, reverse: bool, w: &[f32], bias: &[f32]) {
+    // prev holds the three already-visited neighbours in scan
+    // order, so reverse runs the causal conv on the flipped row
+    // without materializing the flip.
     let mut prev = vec![0.0f32; 3 * channels];
-    for t in 0..seq {
+    for ti in 0..seq {
+        let t = if reverse { seq - 1 - ti } else { ti };
         let cur: Vec<f32> = u[t * stride..t * stride + channels].to_vec();
         for ch in 0..channels {
             let acc = bias[ch]
@@ -916,6 +956,34 @@ pub mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn layernorm_add_row(x: &[f32], weight: &[f32], bias: &[f32], residual: &[f32], out: &mut [f32]) {
+        unsafe {
+            let n = x.len();
+            let mut acc = _mm256_setzero_ps();
+            for chunk in x.chunks_exact(8) {
+                acc = _mm256_add_ps(acc, _mm256_loadu_ps(chunk.as_ptr()));
+            }
+            let mean = hsum_ps(acc) / n as f32;
+            let mv = _mm256_set1_ps(mean);
+            let mut vacc = _mm256_setzero_ps();
+            for chunk in x.chunks_exact(8) {
+                let d = _mm256_sub_ps(_mm256_loadu_ps(chunk.as_ptr()), mv);
+                vacc = _mm256_fmadd_ps(d, d, vacc);
+            }
+            let inv = 1.0 / (hsum_ps(vacc) / n as f32 + 1e-5).sqrt();
+            let invv = _mm256_set1_ps(inv);
+            for i in (0..n).step_by(8) {
+                let res = _mm256_loadu_ps(residual.as_ptr().add(i));
+                let v = _mm256_loadu_ps(x.as_ptr().add(i));
+                let normed = _mm256_mul_ps(_mm256_sub_ps(v, mv), invv);
+                let w = _mm256_loadu_ps(weight.as_ptr().add(i));
+                let b = _mm256_loadu_ps(bias.as_ptr().add(i));
+                _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_add_ps(_mm256_fmadd_ps(normed, w, b), res));
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
     pub unsafe fn activate_slice(kind: Activation, data: &mut [f32]) {
         unsafe {
             let mut chunks = data.chunks_exact_mut(8);
@@ -1074,6 +1142,7 @@ pub mod avx2 {
         seq: usize,
         channels: usize,
         stride: usize,
+        reverse: bool,
         y: &mut [f32],
     ) {
         unsafe {
@@ -1081,7 +1150,8 @@ pub mod avx2 {
             while cb < channels {
                 let mut h = [_mm256_setzero_ps(); 16];
                 let dv = _mm256_loadu_ps(d.as_ptr().add(cb));
-                for t in 0..seq {
+                for ti in 0..seq {
+                    let t = if reverse { seq - 1 - ti } else { ti };
                     let idx = t * channels + cb;
                     let step = _mm256_loadu_ps(delta.as_ptr().add(idx));
                     let x = _mm256_loadu_ps(u.as_ptr().add(t * stride + cb));
@@ -1111,13 +1181,15 @@ pub mod avx2 {
         seq: usize,
         channels: usize,
         stride: usize,
+        reverse: bool,
         w: &[f32],
         bias: &[f32],
     ) {
         unsafe {
             let mut prev = vec![0.0f32; 3 * channels];
             let mut cur = vec![0.0f32; channels];
-            for t in 0..seq {
+            for ti in 0..seq {
+                let t = if reverse { seq - 1 - ti } else { ti };
                 cur.copy_from_slice(&u[t * stride..t * stride + channels]);
                 let mut cb = 0;
                 while cb < channels {
@@ -1250,7 +1322,7 @@ mod tests {
         let a_t: Vec<f32> = (0..state * ch).map(|i| -((i / ch) as f32 + 1.0)).collect();
         let d = fill(ch, 10);
         let mut y = vec![0.0f32; rows * seq * ch];
-        selective_scan(&u, &delta, &b, &c, &z, &a_t, &d, rows, seq, ch, state, ch, &mut y);
+        selective_scan(&u, &delta, &b, &c, &z, &a_t, &d, rows, seq, ch, state, ch, false, &mut y);
         // Independent scalar recurrence for row 0, channel 0.
         let mut h = [0.0f32; 16];
         for t in 0..seq {

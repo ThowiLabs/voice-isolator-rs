@@ -113,6 +113,9 @@ impl Norm {
     fn forward(&self, x: &[f32], width: usize, out: &mut [f32]) {
         kernels::layernorm(x, width, &self.weight, &self.bias, out);
     }
+    fn forward_add(&self, x: &[f32], width: usize, residual: &[f32], out: &mut [f32]) {
+        kernels::layernorm_add(x, width, &self.weight, &self.bias, residual, out);
+    }
 }
 
 /// One pre-norm transformer layer (time or band axis; same shapes).
@@ -359,7 +362,6 @@ struct Scratch {
     f: Vec<f32>,
     g: Vec<f32>,
     h: Vec<f32>,
-    i: Vec<f32>,
     small: Vec<f32>,
 }
 
@@ -374,7 +376,6 @@ impl Scratch {
             f: make(1),
             g: make(1),
             h: make(1),
-            i: make(1),
             small: vec![0.0f32; tokens * 128],
         }
     }
@@ -413,27 +414,6 @@ fn transpose_ab(x: &[f32], a: usize, b: usize, width: usize, out: &mut [f32]) {
             }
         }
     });
-}
-
-/// Reverses the sequence axis of x[rows, seq, width] into out.
-fn flip_seq(x: &[f32], rows: usize, seq: usize, width: usize, out: &mut [f32]) {
-    let xptr = x.as_ptr() as usize;
-    kernels::parallel_rows(out, seq * width, |chunk, first| {
-        let count = chunk.len() / (seq * width);
-        for r in 0..count {
-            for t in 0..seq {
-                // SAFETY: rows partition both buffers.
-                let src = unsafe {
-                    std::slice::from_raw_parts(
-                        (xptr as *const f32).add(((first + r) * seq + (seq - 1 - t)) * width),
-                        width,
-                    )
-                };
-                chunk[(r * seq + t) * width..(r * seq + t + 1) * width].copy_from_slice(src);
-            }
-        }
-    });
-    let _ = rows;
 }
 
 /// Rotary position embedding on the Q and K thirds of
@@ -627,18 +607,15 @@ impl Model {
         let state = self.config.mamba_state;
         let dt_rank = width.div_ceil(16);
         let tokens = rows * seq;
-        // Input, flipped when running backwards (scratch.f).
-        let input: &[f32] = if reverse {
-            flip_seq(x, rows, seq, width, &mut scratch.f[..tokens * width]);
-            &scratch.f[..tokens * width]
-        } else {
-            x
-        };
+        // Backwards runs index the sequence in reverse inside the
+        // conv and scan; row-wise projections do not care about
+        // token order, so no flipped copies are materialized.
+        let input: &[f32] = x;
         // xz stays packed in scratch.a: x is the first inner columns
         // of each row, z the second half. Conv, x_proj and the scan
         // read it with a 2*inner stride instead of copying halves out.
         layer.in_proj.forward(input, tokens, Activation::None, &mut scratch.a[..tokens * 2 * inner]);
-        kernels::conv_silu(&mut scratch.a[..tokens * 2 * inner], rows, seq, inner, 2 * inner, &layer.conv_w_t, &layer.conv_bias);
+        kernels::conv_silu(&mut scratch.a[..tokens * 2 * inner], rows, seq, inner, 2 * inner, reverse, &layer.conv_w_t, &layer.conv_bias);
         let xbc_width = dt_rank + 2 * state;
         kernels::gemm_packed(
             &scratch.a[..tokens * 2 * inner],
@@ -696,14 +673,10 @@ impl Model {
             inner,
             state,
             2 * inner,
+            reverse,
             &mut scratch.b[..tokens * inner],
         );
-        if reverse {
-            layer.out_proj.forward(&scratch.b[..tokens * inner], tokens, Activation::None, &mut scratch.e[..tokens * width]);
-            flip_seq(&scratch.e[..tokens * width], rows, seq, width, out);
-        } else {
-            layer.out_proj.forward(&scratch.b[..tokens * inner], tokens, Activation::None, out);
-        }
+        layer.out_proj.forward(&scratch.b[..tokens * inner], tokens, Activation::None, out);
     }
 
 }
@@ -754,7 +727,9 @@ impl Model {
             }
         });
         block.output_proj.forward(&scratch.b[..tokens * 2 * width], tokens, Activation::None, &mut scratch.e[..tokens * width]);
-        block.norm.forward(&scratch.e[..tokens * width], width, out);
+        // Residual add fused into the norm; out may alias x because
+        // x is fully read before this point and the add is row-wise.
+        block.norm.forward_add(&scratch.e[..tokens * width], width, x, out);
     }
 
     /// One dual-path block over features[bands, frames, width].
@@ -771,21 +746,18 @@ impl Model {
                 transpose_ab(&scratch.g[..tokens * width], frames, bands, width, features);
             }
             Block::Mamba { time, freq } => {
-                // features += time_mamba(features), landing in scratch.i
-                // (bidir_mamba never touches g or i).
-                let landing = scratch.i.as_mut_ptr();
-                // SAFETY: see above; landing covers tokens*width.
-                let landing_slice = unsafe { std::slice::from_raw_parts_mut(landing, tokens * width) };
-                self.bidir_mamba(time, features, bands, frames, scratch, landing_slice);
-                kernels::add_inplace(features, &scratch.i[..tokens * width]);
+                // bidir_mamba adds its input back in the final norm,
+                // so it can write over its input buffer: the input
+                // is fully read before that point.
+                // SAFETY: see above; out aliases features row-wise.
+                let out = unsafe { std::slice::from_raw_parts_mut(features.as_mut_ptr(), tokens * width) };
+                self.bidir_mamba(time, features, bands, frames, scratch, out);
                 transpose_ab(features, bands, frames, width, &mut scratch.g[..tokens * width]);
-                // SAFETY: bidir_mamba never touches scratch.g or i.
+                // SAFETY: bidir_mamba never touches scratch.g; out
+                // aliases it row-wise as above.
                 let transposed = unsafe { std::slice::from_raw_parts(scratch.g.as_ptr(), tokens * width) };
-                let landing = scratch.i.as_mut_ptr();
-                // SAFETY: see above.
-                let landing_slice = unsafe { std::slice::from_raw_parts_mut(landing, tokens * width) };
-                self.bidir_mamba(freq, transposed, frames, bands, scratch, landing_slice);
-                kernels::add_inplace(&mut scratch.g[..tokens * width], &scratch.i[..tokens * width]);
+                let out = unsafe { std::slice::from_raw_parts_mut(scratch.g.as_mut_ptr(), tokens * width) };
+                self.bidir_mamba(freq, transposed, frames, bands, scratch, out);
                 transpose_ab(&scratch.g[..tokens * width], frames, bands, width, features);
             }
         }
