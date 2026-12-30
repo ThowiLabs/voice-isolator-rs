@@ -1,14 +1,24 @@
 //! voice-isolator-rs: CPU-only voice isolation CLI.
 //!
-//! Exit codes: 0 success, 1 runtime error, 2 usage error.
-//! Human progress goes to stderr; --json metrics go to stdout.
+//! Exit codes: 0 success, 1 runtime error (including a batch where
+//! any file failed), 2 usage error. Human progress goes to stderr;
+//! --json prints structured JSON-lines events on stdout.
 
+mod pipeline;
+
+use pipeline::{
+    process_file, CheckpointMode, FileEvent, FileJob, FileResult, OutputFormatChoice,
+};
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
-use voice_isolator_core::audio::{read_audio, write_wav};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use voice_isolator_core::audio::{probe_audio, WavFormat};
 use voice_isolator_core::json::quote;
-use voice_isolator_core::{convert_model, kernels, IsolateOptions, Model, Policy, Recipe};
+use voice_isolator_core::{convert_model, kernels, Model, Policy, Recipe};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -16,36 +26,72 @@ const HELP: &str = "\
 voice-isolator-rs - isolate the voice from a recording, CPU only
 
 USAGE:
-    voice-isolator-rs <input.mp3|input.wav> [options]
+    voice-isolator-rs <input> [<input> ...] [options]
     voice-isolator-rs convert <denoiser.safetensors> <model.viq> [--recipe mixed|q4|q8|f32] [--json]
 
+Input formats, detected by content (not extension): WAV, MP3,
+M4A/AAC/MP4, FLAC, OGG/Vorbis, AIFF, ALAC/CAF. Any sample rate,
+mono or multichannel (channels are averaged). Recordings of any
+length stream window by window with roughly constant memory.
+
 OPTIONS:
-    -o, --output <path>       Voice output WAV (default: <input>.voice.wav)
-        --background <path>   Background output WAV (default: <input>.background.wav)
+    -o, --output <path>       Voice output WAV (single input only;
+                              default: <input>.voice.wav)
+        --background <path>   Background output WAV (single input
+                              only; default: <input>.background.wav)
         --no-background       Do not write the background stem
+        --out-dir <dir>       Write stems into this directory
+                              (created if missing)
+        --jobs <n>            Files processed in parallel
+                              (default: 1; each job needs roughly
+                              0.7 GB of RAM on top of the model)
         --policy <name>       foreground (default) or both
         --model <path>        Model file (.viq or denoiser.safetensors).
                               Default: models/denoiser-q4.viq beside the
                               executable, then ./models/denoiser-q4.viq
-        --threads <n>         Worker threads (default: all cores)\n        --overlap <seconds>   Window overlap (default: 0.5, model config is 2)\n                              Smaller is faster, e.g. 1 or 0.5
-        --json                Print run metrics as JSON on stdout
+        --threads <n>         Worker threads per file (default: all
+                              cores divided by --jobs)
+        --overlap <seconds>   Window overlap (default: 0.5, model
+                              config is 2; smaller is faster)
+        --output-format <f>   auto (default), float32 or pcm16.
+                              Auto keeps float32 up to 30 minutes
+                              and uses 16-bit PCM beyond that, or
+                              when the duration is unknown. Very
+                              long outputs use RF64 WAV headers.
+        --checkpoint          Save a resume checkpoint after every
+                              window (default: on for recordings
+                              of 10 minutes or more)
+        --no-checkpoint       Never write checkpoints
+        --resume              Continue from the checkpoint left by
+                              an interrupted run
+        --json                Print JSON-lines events on stdout:
+                              file_start, progress (per window,
+                              with percent and ETA), file_done,
+                              file_error and a final batch_done
     -h, --help                Show this help
     -V, --version             Show the version
 
-The voice and background stems are mono float32 WAV at the input
-sample rate and sum back to the input. Exit codes: 0 ok, 1 error,
-2 usage error.
+The voice and background stems are mono WAV at the input sample
+rate and length and sum back to the input. Progress with percent
+and ETA goes to stderr. In a batch one failure does not stop the
+rest; the exit code is 0 when every file succeeded, 1 when any
+file failed, 2 for usage errors.
 ";
 
 struct Args {
-    input: PathBuf,
+    inputs: Vec<PathBuf>,
     output: Option<PathBuf>,
     background: Option<PathBuf>,
     no_background: bool,
+    out_dir: Option<PathBuf>,
+    jobs: usize,
     policy: Policy,
     overlap: Option<f64>,
     model: Option<PathBuf>,
     threads: usize,
+    output_format: OutputFormatChoice,
+    checkpoint: CheckpointMode,
+    resume: bool,
     json: bool,
 }
 
@@ -58,6 +104,105 @@ enum Parsed {
 
 fn usage_error(msg: &str) -> String {
     format!("error: {msg}\n\n{HELP}")
+}
+
+fn stem_path(input: &Path, suffix: &str, out_dir: Option<&Path>) -> PathBuf {
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+    let name = format!("{stem}.{suffix}.wav");
+    match out_dir {
+        Some(dir) => dir.join(name),
+        None => match input.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+            _ => PathBuf::from(name),
+        },
+    }
+}
+
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Output paths a run would write, in input order (voice, then
+/// background when enabled). Used for collision checks up front.
+fn planned_outputs(args: &Args) -> Vec<(PathBuf, Option<PathBuf>)> {
+    args.inputs
+        .iter()
+        .map(|input| {
+            let voice = if args.inputs.len() == 1 {
+                args.output
+                    .clone()
+                    .unwrap_or_else(|| stem_path(input, "voice", args.out_dir.as_deref()))
+            } else {
+                stem_path(input, "voice", args.out_dir.as_deref())
+            };
+            let background = if args.no_background {
+                None
+            } else if args.inputs.len() == 1 && args.background.is_some() {
+                args.background.clone()
+            } else {
+                Some(stem_path(input, "background", args.out_dir.as_deref()))
+            };
+            (voice, background)
+        })
+        .collect()
+}
+
+fn validate_args(args: &Args) -> Result<(), String> {
+    if args.inputs.is_empty() {
+        return Err(usage_error("missing input file"));
+    }
+    if args.inputs.len() > 1 && args.output.is_some() {
+        return Err(usage_error("--output only works with a single input; use --out-dir for batches"));
+    }
+    if args.inputs.len() > 1 && args.background.is_some() {
+        return Err(usage_error("--background only works with a single input; use --out-dir for batches"));
+    }
+    if args.out_dir.is_some() && (args.output.is_some() || args.background.is_some()) {
+        return Err(usage_error("--out-dir cannot be combined with --output or --background"));
+    }
+    if args.no_background && args.background.is_some() {
+        return Err(usage_error("--background and --no-background cannot be combined"));
+    }
+    if args.resume && args.checkpoint == CheckpointMode::Off {
+        return Err(usage_error("--resume and --no-checkpoint cannot be combined"));
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let inputs: HashSet<PathBuf> = args.inputs.iter().map(|p| absolute_lexical(p)).collect();
+    for (voice, background) in planned_outputs(args) {
+        for output in std::iter::once(&voice).chain(background.iter()) {
+            let key = absolute_lexical(output);
+            if inputs.contains(&key) {
+                return Err(usage_error(&format!(
+                    "output {} would overwrite an input file",
+                    output.display()
+                )));
+            }
+            if !seen.insert(key) {
+                return Err(usage_error(&format!(
+                    "two stems would be written to {}; rename inputs or use separate --out-dir runs",
+                    output.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_args(argv: &[String]) -> Result<Parsed, String> {
@@ -96,30 +241,50 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         _ => {}
     }
     let mut args = Args {
-        input: PathBuf::new(),
+        inputs: Vec::new(),
         output: None,
         background: None,
         no_background: false,
+        out_dir: None,
+        jobs: 1,
         policy: Policy::Foreground,
         overlap: Some(0.5),
         model: None,
         threads: 0,
+        output_format: OutputFormatChoice::Auto,
+        checkpoint: CheckpointMode::Auto,
+        resume: false,
         json: false,
     };
-    let mut have_input = false;
     let mut i = 0;
+    let mut positional_only = false;
     while i < argv.len() {
         let arg = argv[i].as_str();
+        if positional_only {
+            args.inputs.push(PathBuf::from(arg));
+            i += 1;
+            continue;
+        }
         let mut value = |name: &str| -> Result<String, String> {
             i += 1;
             argv.get(i).cloned().ok_or_else(|| usage_error(&format!("{name} needs a value")))
         };
         match arg {
+            "--" => positional_only = true,
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
             "-o" | "--output" => args.output = Some(PathBuf::from(value("--output")?)),
             "--background" => args.background = Some(PathBuf::from(value("--background")?)),
             "--no-background" => args.no_background = true,
+            "--out-dir" => args.out_dir = Some(PathBuf::from(value("--out-dir")?)),
+            "--jobs" => {
+                let v = value("--jobs")?;
+                args.jobs = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=16).contains(n))
+                    .ok_or_else(|| usage_error("--jobs needs an integer between 1 and 16"))?;
+            }
             "--policy" => {
                 let v = value("--policy")?;
                 args.policy = Policy::from_name(&v).map_err(|e| usage_error(&e.to_string()))?;
@@ -143,26 +308,27 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                     .filter(|n| *n >= 1)
                     .ok_or_else(|| usage_error("--threads needs a positive integer"))?;
             }
+            "--output-format" => {
+                let v = value("--output-format")?;
+                args.output_format = match v.as_str() {
+                    "auto" => OutputFormatChoice::Auto,
+                    _ => OutputFormatChoice::Fixed(
+                        WavFormat::from_name(&v).map_err(|e| usage_error(&e.to_string()))?,
+                    ),
+                };
+            }
+            "--checkpoint" => args.checkpoint = CheckpointMode::On,
+            "--no-checkpoint" => args.checkpoint = CheckpointMode::Off,
+            "--resume" => args.resume = true,
             "--json" => args.json = true,
             other if other.starts_with('-') && other.len() > 1 => {
                 return Err(usage_error(&format!("unknown option '{other}'")));
             }
-            other => {
-                if have_input {
-                    return Err(usage_error("only one input file is accepted"));
-                }
-                args.input = PathBuf::from(other);
-                have_input = true;
-            }
+            other => args.inputs.push(PathBuf::from(other)),
         }
         i += 1;
     }
-    if !have_input {
-        return Err(usage_error("missing input file"));
-    }
-    if args.no_background && args.background.is_some() {
-        return Err(usage_error("--background and --no-background cannot be combined"));
-    }
+    validate_args(&args)?;
     Ok(Parsed::Run(args))
 }
 
@@ -178,15 +344,6 @@ fn default_model_path() -> Option<PathBuf> {
     candidates.push(PathBuf::from("models/denoiser-q4.viq"));
     candidates.push(PathBuf::from("models/denoiser.safetensors"));
     candidates.into_iter().find(|p| p.is_file())
-}
-
-fn stem_path(input: &Path, suffix: &str) -> PathBuf {
-    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
-    let name = format!("{stem}.{suffix}.wav");
-    match input.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
-        _ => PathBuf::from(name),
-    }
 }
 
 /// Peak resident set size of this process in MiB (Linux /proc).
@@ -206,98 +363,501 @@ fn peak_rss_mb() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn rms_peak(samples: &[f32]) -> (f64, f64) {
-    if samples.is_empty() {
-        return (0.0, 0.0);
+fn fmt_clock(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "--:--".to_string();
     }
-    let sum: f64 = samples.iter().map(|v| (*v as f64) * (*v as f64)).sum();
-    let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    ((sum / samples.len() as f64).sqrt(), peak as f64)
+    let total = seconds.round() as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }
 
-fn run(args: Args) -> Result<(), String> {
-    kernels::set_threads(args.threads);
-    let model_path = match &args.model {
-        Some(p) => p.clone(),
-        None => default_model_path().ok_or_else(|| {
-            "no model found: pass --model <path> or place models/denoiser-q4.viq beside the executable".to_string()
-        })?,
-    };
-    let audio = read_audio(&args.input).map_err(|e| e.to_string())?;
-    let duration = audio.duration_seconds();
-    eprintln!(
-        "input: {} ({:.2} s, {} Hz, {} channel{})",
-        args.input.display(),
-        duration,
-        audio.sample_rate,
-        audio.channels,
-        if audio.channels == 1 { "" } else { "s" }
-    );
-    let load_start = Instant::now();
-    let model = Model::load(&model_path).map_err(|e| e.to_string())?;
-    let load_seconds = load_start.elapsed().as_secs_f64();
-    eprintln!("model: {} ({})", model_path.display(), model.format());
-    let options = IsolateOptions { policy: args.policy, background: !args.no_background, overlap_seconds: args.overlap };
-    let start = Instant::now();
-    let stems = model
-        .isolate_with_progress(&audio, options, &|done, total| {
-            eprintln!("window {done}/{total}");
-        })
-        .map_err(|e| e.to_string())?;
-    let process_seconds = start.elapsed().as_secs_f64();
-    let voice_path = args.output.clone().unwrap_or_else(|| stem_path(&args.input, "voice"));
-    write_wav(&voice_path, &stems.voice, stems.sample_rate).map_err(|e| e.to_string())?;
-    let mut background_path: Option<PathBuf> = None;
-    if let Some(background) = &stems.background {
-        let path = args.background.clone().unwrap_or_else(|| stem_path(&args.input, "background"));
-        write_wav(&path, background, stems.sample_rate).map_err(|e| e.to_string())?;
-        background_path = Some(path);
+fn eta_seconds(elapsed: f64, fraction: f64) -> Option<f64> {
+    if fraction > 0.01 && fraction < 1.0 {
+        Some(elapsed / fraction - elapsed)
+    } else if fraction >= 1.0 {
+        Some(0.0)
+    } else {
+        None
     }
-    let (voice_rms, voice_peak) = rms_peak(&stems.voice);
-    let (bg_rms, bg_peak) = stems.background.as_deref().map(rms_peak).unwrap_or((0.0, 0.0));
-    let rtf = if process_seconds > 0.0 { duration / process_seconds } else { 0.0 };
-    eprintln!(
-        "voice: {} (RMS {:.4}, peak {:.4})",
-        voice_path.display(),
-        voice_rms,
-        voice_peak
-    );
-    if let Some(path) = &background_path {
-        eprintln!("background: {} (RMS {:.4}, peak {:.4})", path.display(), bg_rms, bg_peak);
-    }
-    eprintln!(
-        "done in {:.2} s ({:.2}x real time, {} threads)",
-        process_seconds,
-        rtf,
-        kernels::threads()
-    );
-    if args.json {
-        println!(
-            "{{\"input\":{},\"output\":{},\"background\":{},\"policy\":{},\"model\":{},\"model_format\":{},\
-             \"sample_rate\":{},\"channels\":{},\"duration_seconds\":{:.3},\"load_seconds\":{:.3},\
-             \"process_seconds\":{:.3},\"realtime_factor\":{:.3},\"threads\":{},\"peak_rss_mb\":{:.1},\
-             \"voice_rms\":{:.6},\"voice_peak\":{:.6},\"background_rms\":{:.6},\"background_peak\":{:.6}}}",
-            quote(&args.input.display().to_string()),
-            quote(&voice_path.display().to_string()),
-            background_path.as_ref().map(|p| quote(&p.display().to_string())).unwrap_or_else(|| "null".into()),
-            quote(args.policy.name()),
-            quote(&model_path.display().to_string()),
-            quote(model.format()),
-            audio.sample_rate,
-            audio.channels,
-            duration,
+}
+
+fn batch_exit_code(failed: usize) -> i32 {
+    if failed == 0 { 0 } else { 1 }
+}
+
+struct ReporterState {
+    started: Instant,
+    durations: Vec<Option<f64>>,
+    fractions: Vec<f64>,
+    active: Vec<bool>,
+    finished: Vec<bool>,
+    last_print: Instant,
+}
+
+struct Reporter {
+    json: bool,
+    total_files: usize,
+    model_path: String,
+    model_format: String,
+    policy: String,
+    load_seconds: f64,
+    threads_per_file: usize,
+    jobs: usize,
+    state: Mutex<ReporterState>,
+}
+
+impl Reporter {
+    fn new(
+        json: bool,
+        durations: Vec<Option<f64>>,
+        model_path: &Path,
+        model_format: &str,
+        policy: Policy,
+        load_seconds: f64,
+        threads_per_file: usize,
+        jobs: usize,
+    ) -> Reporter {
+        let total_files = durations.len();
+        Reporter {
+            json,
+            total_files,
+            model_path: model_path.display().to_string(),
+            model_format: model_format.to_string(),
+            policy: policy.name().to_string(),
             load_seconds,
-            process_seconds,
-            rtf,
-            kernels::threads(),
-            peak_rss_mb(),
-            voice_rms,
-            voice_peak,
-            bg_rms,
-            bg_peak,
+            threads_per_file,
+            jobs,
+            state: Mutex::new(ReporterState {
+                started: Instant::now(),
+                durations,
+                fractions: vec![0.0; total_files],
+                active: vec![false; total_files],
+                finished: vec![false; total_files],
+                last_print: Instant::now(),
+            }),
+        }
+    }
+
+    fn print_json(&self, line: String) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }
+
+    /// Batch completion 0.0..=1.0, weighted by duration when every
+    /// duration is known, by file otherwise.
+    fn global_fraction(state: &ReporterState) -> f64 {
+        if state.durations.iter().all(|d| d.is_some()) {
+            let total: f64 = state.durations.iter().map(|d| d.unwrap()).sum();
+            if total > 0.0 {
+                let done: f64 = state
+                    .durations
+                    .iter()
+                    .zip(&state.fractions)
+                    .map(|(d, f)| d.unwrap() * f)
+                    .sum();
+                return (done / total).clamp(0.0, 1.0);
+            }
+        }
+        if state.fractions.is_empty() {
+            return 1.0;
+        }
+        (state.fractions.iter().sum::<f64>() / state.fractions.len() as f64).clamp(0.0, 1.0)
+    }
+
+    fn file_event(&self, index: usize, input: &Path, event: FileEvent) {
+        let mut state = self.state.lock().unwrap();
+        match event {
+            FileEvent::Started(start) => {
+                state.active[index] = true;
+                if state.durations[index].is_none() {
+                    state.durations[index] = start.info.duration_seconds();
+                }
+                state.last_print = Instant::now();
+                if self.json {
+                    self.print_json(format!(
+                        "{{\"event\":\"file_start\",\"index\":{},\"total_files\":{},\"input\":{},\"input_format\":{},\"sample_rate\":{},\"channels\":{},\"duration_seconds\":{},\"output_format\":{},\"resumed\":{},\"windows_total\":{}}}",
+                        index + 1,
+                        self.total_files,
+                        quote(&input.display().to_string()),
+                        quote(&start.info.format),
+                        start.info.sample_rate,
+                        start.info.channels,
+                        start.info.duration_seconds().map(|d| format!("{d:.3}")).unwrap_or_else(|| "null".into()),
+                        quote(start.output_format.name()),
+                        start.resumed,
+                        start.windows_total.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+                    ));
+                } else {
+                    let duration = start
+                        .info
+                        .duration_seconds()
+                        .map(|d| format!("{d:.2} s"))
+                        .unwrap_or_else(|| "unknown length".to_string());
+                    eprintln!(
+                        "[{}/{}] {} ({}, {} Hz, {} channel{}, {}){}",
+                        index + 1,
+                        self.total_files,
+                        input.display(),
+                        duration,
+                        start.info.sample_rate,
+                        start.info.channels,
+                        if start.info.channels == 1 { "" } else { "s" },
+                        start.info.format,
+                        if start.resumed { " [resumed from checkpoint]" } else { "" },
+                    );
+                }
+            }
+            FileEvent::Progress(progress) => {
+                if let Some(fraction) = progress.fraction {
+                    state.fractions[index] = fraction;
+                }
+                let global = Self::global_fraction(&state);
+                let batch_elapsed = state.started.elapsed().as_secs_f64();
+                let file_eta = progress
+                    .fraction
+                    .and_then(|f| eta_seconds(progress.elapsed_seconds, f));
+                // A resumed single file starts at a high fraction,
+                // so batch elapsed would understate the ETA; the
+                // file ETA already includes the earlier segment.
+                let batch_eta = if self.total_files == 1 {
+                    file_eta
+                } else {
+                    eta_seconds(batch_elapsed, global)
+                };
+                state.last_print = Instant::now();
+                if self.json {
+                    self.print_json(format!(
+                        "{{\"event\":\"progress\",\"index\":{},\"total_files\":{},\"input\":{},\"windows_done\":{},\"windows_total\":{},\"percent\":{},\"elapsed_seconds\":{:.3},\"eta_seconds\":{},\"batch_percent\":{:.1},\"batch_eta_seconds\":{}}}",
+                        index + 1,
+                        self.total_files,
+                        quote(&input.display().to_string()),
+                        progress.windows_done,
+                        progress.windows_total.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+                        progress.fraction.map(|f| format!("{:.1}", f * 100.0)).unwrap_or_else(|| "null".into()),
+                        progress.elapsed_seconds,
+                        file_eta.map(|e| format!("{e:.1}")).unwrap_or_else(|| "null".into()),
+                        global * 100.0,
+                        batch_eta.map(|e| format!("{e:.1}")).unwrap_or_else(|| "null".into()),
+                    ));
+                } else {
+                    let percent = progress
+                        .fraction
+                        .map(|f| format!("{:.0}%", f * 100.0))
+                        .unwrap_or_else(|| "--%".to_string());
+                    let windows = match progress.windows_total {
+                        Some(total) => format!("window {}/{total}", progress.windows_done),
+                        None => format!("window {}", progress.windows_done),
+                    };
+                    eprintln!(
+                        "[{}/{}] {} {} {} elapsed {} eta {} | batch {:.0}% eta {}",
+                        index + 1,
+                        self.total_files,
+                        input.display(),
+                        percent,
+                        windows,
+                        fmt_clock(progress.elapsed_seconds),
+                        file_eta.map(fmt_clock).unwrap_or_else(|| "--:--".into()),
+                        global * 100.0,
+                        batch_eta.map(fmt_clock).unwrap_or_else(|| "--:--".into()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn file_done(&self, index: usize, result: &FileResult) {
+        let mut state = self.state.lock().unwrap();
+        state.active[index] = false;
+        state.finished[index] = true;
+        state.fractions[index] = 1.0;
+        state.last_print = Instant::now();
+        let rtf = if result.process_seconds > 0.0 {
+            result.duration_seconds / result.process_seconds
+        } else {
+            0.0
+        };
+        if self.json {
+            self.print_json(format!(
+                "{{\"event\":\"file_done\",\"index\":{},\"total_files\":{},\"input\":{},\"output\":{},\"background\":{},\"policy\":{},\"model\":{},\"model_format\":{},\"input_format\":{},\"output_format\":{},\"sample_rate\":{},\"channels\":{},\"duration_seconds\":{:.3},\"load_seconds\":{:.3},\"process_seconds\":{:.3},\"realtime_factor\":{:.3},\"threads\":{},\"jobs\":{},\"windows\":{},\"peak_rss_mb\":{:.1},\"voice_rms\":{:.6},\"voice_peak\":{:.6},\"background_rms\":{:.6},\"background_peak\":{:.6},\"clipped_samples\":{},\"skipped_packets\":{},\"resumed\":{},\"warning\":{}}}",
+                index + 1,
+                self.total_files,
+                quote(&result.input.display().to_string()),
+                quote(&result.output.display().to_string()),
+                result.background.as_ref().map(|p| quote(&p.display().to_string())).unwrap_or_else(|| "null".into()),
+                quote(&self.policy),
+                quote(&self.model_path),
+                quote(&self.model_format),
+                quote(&result.input_format),
+                quote(result.output_format.name()),
+                result.sample_rate,
+                result.channels,
+                result.duration_seconds,
+                self.load_seconds,
+                result.process_seconds,
+                rtf,
+                self.threads_per_file,
+                self.jobs,
+                result.windows,
+                peak_rss_mb(),
+                result.voice_rms,
+                result.voice_peak,
+                result.background_rms,
+                result.background_peak,
+                result.clipped_samples,
+                result.skipped_packets,
+                result.resumed,
+                result.warning.as_ref().map(|w| quote(w)).unwrap_or_else(|| "null".into()),
+            ));
+        } else {
+            eprintln!(
+                "[{}/{}] done {} -> {} (RMS {:.4}, peak {:.4}, {}, {:.2} s, {:.2}x real time)",
+                index + 1,
+                self.total_files,
+                result.input.display(),
+                result.output.display(),
+                result.voice_rms,
+                result.voice_peak,
+                result.output_format.name(),
+                result.process_seconds,
+                rtf,
+            );
+            if let Some(background) = &result.background {
+                eprintln!(
+                    "[{}/{}] background {} (RMS {:.4}, peak {:.4})",
+                    index + 1,
+                    self.total_files,
+                    background.display(),
+                    result.background_rms,
+                    result.background_peak,
+                );
+            }
+            if result.clipped_samples > 0 {
+                eprintln!(
+                    "[{}/{}] warning: {} sample(s) clipped in 16-bit output",
+                    index + 1,
+                    self.total_files,
+                    result.clipped_samples,
+                );
+            }
+        }
+        if let Some(warning) = &result.warning {
+            eprintln!("[{}/{}] warning: {warning}", index + 1, self.total_files);
+        }
+    }
+
+    fn file_error(&self, index: usize, input: &Path, error: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.active[index] = false;
+        state.finished[index] = true;
+        state.fractions[index] = 1.0;
+        state.last_print = Instant::now();
+        if self.json {
+            self.print_json(format!(
+                "{{\"event\":\"file_error\",\"index\":{},\"total_files\":{},\"input\":{},\"error\":{}}}",
+                index + 1,
+                self.total_files,
+                quote(&input.display().to_string()),
+                quote(error),
+            ));
+        }
+        eprintln!("[{}/{}] error: {}: {error}", index + 1, self.total_files, input.display());
+    }
+
+    /// Heartbeat between windows so a long window never looks hung.
+    fn heartbeat(&self) {
+        if self.json {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.active.iter().any(|a| *a) || state.last_print.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        state.last_print = Instant::now();
+        let global = Self::global_fraction(&state);
+        let elapsed = state.started.elapsed().as_secs_f64();
+        let eta = eta_seconds(elapsed, global);
+        eprintln!(
+            "working: batch {:.0}% elapsed {} eta {}",
+            global * 100.0,
+            fmt_clock(elapsed),
+            eta.map(fmt_clock).unwrap_or_else(|| "--:--".into()),
         );
     }
-    Ok(())
+
+    fn batch_done(&self, ok: usize, failed: usize, seconds: f64, failures: &[(PathBuf, String)]) {
+        if self.json {
+            let failure_list: Vec<String> = failures
+                .iter()
+                .map(|(input, error)| {
+                    format!(
+                        "{{\"input\":{},\"error\":{}}}",
+                        quote(&input.display().to_string()),
+                        quote(error)
+                    )
+                })
+                .collect();
+            self.print_json(format!(
+                "{{\"event\":\"batch_done\",\"ok\":{},\"failed\":{},\"total\":{},\"seconds\":{:.3},\"load_seconds\":{:.3},\"exit_code\":{},\"peak_rss_mb\":{:.1},\"failures\":[{}]}}",
+                ok,
+                failed,
+                self.total_files,
+                seconds,
+                self.load_seconds,
+                batch_exit_code(failed),
+                peak_rss_mb(),
+                failure_list.join(","),
+            ));
+        }
+        eprintln!(
+            "batch: {ok} ok, {failed} failed, {} total in {} (model load {:.2} s, {} job(s) x {} thread(s), peak RSS {:.0} MB)",
+            self.total_files,
+            fmt_clock(seconds),
+            self.load_seconds,
+            self.jobs,
+            self.threads_per_file,
+            peak_rss_mb(),
+        );
+        for (input, error) in failures {
+            eprintln!("failed: {}: {error}", input.display());
+        }
+    }
+}
+
+fn run(args: Args) -> i32 {
+    let cores = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1);
+    let jobs = args.jobs.min(args.inputs.len()).max(1);
+    let threads_per_file = if args.threads > 0 {
+        args.threads
+    } else {
+        (cores / jobs).max(1)
+    };
+    kernels::set_threads(threads_per_file);
+
+    let fail = |message: String| -> i32 {
+        if args.json {
+            println!("{{\"event\":\"error\",\"error\":{}}}", quote(&message));
+        }
+        eprintln!("error: {message}");
+        1
+    };
+    let model_path = match &args.model {
+        Some(p) => p.clone(),
+        None => match default_model_path() {
+            Some(p) => p,
+            None => {
+                return fail(
+                    "no model found: pass --model <path> or place models/denoiser-q4.viq beside the executable"
+                        .to_string(),
+                )
+            }
+        },
+    };
+    if let Some(out_dir) = &args.out_dir {
+        if let Err(e) = std::fs::create_dir_all(out_dir) {
+            return fail(format!("cannot create output directory {}: {e}", out_dir.display()));
+        }
+    }
+    let load_start = Instant::now();
+    let model = match Model::load(&model_path) {
+        Ok(model) => model,
+        Err(e) => return fail(e.to_string()),
+    };
+    let load_seconds = load_start.elapsed().as_secs_f64();
+    if !args.json {
+        eprintln!("model: {} ({})", model_path.display(), model.format());
+    }
+
+    let outputs = planned_outputs(&args);
+    let jobs_list: Vec<FileJob> = args
+        .inputs
+        .iter()
+        .zip(outputs)
+        .map(|(input, (voice_path, background_path))| FileJob {
+            input: input.clone(),
+            voice_path,
+            background_path,
+            policy: args.policy,
+            overlap: args.overlap,
+            output_format: args.output_format,
+            checkpoint: args.checkpoint,
+            resume: args.resume,
+        })
+        .collect();
+    // Durations up front for batch percent/ETA; a file that does
+    // not probe still goes through the pipeline, which reports the
+    // same error as its file_error.
+    let durations: Vec<Option<f64>> = args
+        .inputs
+        .iter()
+        .map(|input| probe_audio(input).ok().and_then(|info| info.duration_seconds()))
+        .collect();
+    let reporter = Arc::new(Reporter::new(
+        args.json,
+        durations,
+        &model_path,
+        model.format(),
+        args.policy,
+        load_seconds,
+        threads_per_file,
+        jobs,
+    ));
+
+    let batch_start = Instant::now();
+    let stop_heartbeat = Arc::new(AtomicBool::new(false));
+    let heartbeat = {
+        let reporter = Arc::clone(&reporter);
+        let stop = Arc::clone(&stop_heartbeat);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(1));
+                reporter.heartbeat();
+            }
+        })
+    };
+
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<FileResult, String>>>> =
+        Mutex::new((0..jobs_list.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= jobs_list.len() {
+                    break;
+                }
+                let job = &jobs_list[index];
+                let report = |event: FileEvent| reporter.file_event(index, &job.input, event);
+                let outcome = process_file(job, &model, &model_path, &report);
+                match &outcome {
+                    Ok(result) => reporter.file_done(index, result),
+                    Err(error) => reporter.file_error(index, &job.input, error),
+                }
+                results.lock().unwrap()[index] = Some(outcome);
+            });
+        }
+    });
+    stop_heartbeat.store(true, Ordering::Relaxed);
+    let _ = heartbeat.join();
+
+    let results = results.into_inner().unwrap();
+    let mut ok = 0usize;
+    let mut failures: Vec<(PathBuf, String)> = Vec::new();
+    for (job, outcome) in jobs_list.iter().zip(results) {
+        match outcome {
+            Some(Ok(_)) => ok += 1,
+            Some(Err(error)) => failures.push((job.input.clone(), error)),
+            None => failures.push((job.input.clone(), "internal error: file was not processed".to_string())),
+        }
+    }
+    let failed = failures.len();
+    reporter.batch_done(ok, failed, batch_start.elapsed().as_secs_f64(), &failures);
+    batch_exit_code(failed)
 }
 
 fn convert(input: &Path, output: &Path, recipe: Recipe, json: bool) -> Result<(), String> {
@@ -346,13 +906,7 @@ fn main() -> ExitCode {
             println!("voice-isolator-rs {VERSION}");
             ExitCode::from(0)
         }
-        Ok(Parsed::Run(args)) => match run(args) {
-            Ok(()) => ExitCode::from(0),
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::from(1)
-            }
-        },
+        Ok(Parsed::Run(args)) => ExitCode::from(run(args) as u8),
         Ok(Parsed::Convert { input, output, recipe, json }) => match convert(&input, &output, recipe, json) {
             Ok(()) => ExitCode::from(0),
             Err(e) => {
@@ -364,5 +918,58 @@ fn main() -> ExitCode {
             eprint!("{e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Parsed, String> {
+        parse_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn batch_args_parse() {
+        match parse(&["a.mp3", "b.flac", "--out-dir", "out", "--jobs", "2", "--json"]).unwrap() {
+            Parsed::Run(args) => {
+                assert_eq!(args.inputs.len(), 2);
+                assert_eq!(args.jobs, 2);
+                assert!(args.json);
+                let outputs = planned_outputs(&args);
+                assert_eq!(outputs[0].0, PathBuf::from("out/a.voice.wav"));
+                assert_eq!(outputs[1].1, Some(PathBuf::from("out/b.background.wav")));
+            }
+            _ => panic!("expected run"),
+        }
+    }
+
+    #[test]
+    fn usage_errors_are_usage_errors() {
+        for argv in [
+            vec!["a.mp3", "b.mp3", "-o", "x.wav"],
+            vec!["a.mp3", "--out-dir", "out", "-o", "x.wav"],
+            vec!["a.mp3", "--jobs", "0"],
+            vec!["a.mp3", "--jobs", "99"],
+            vec!["a.mp3", "--output-format", "mp3"],
+            vec!["a.mp3", "--resume", "--no-checkpoint"],
+            vec!["a.mp3", "--nope"],
+            vec!["--json"],
+            vec!["dir/a.mp3", "other/a.mp3", "--out-dir", "out"],
+            vec!["a.mp3", "-o", "a.mp3"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?} must be a usage error");
+        }
+    }
+
+    #[test]
+    fn eta_and_exit_codes() {
+        assert_eq!(eta_seconds(10.0, 0.5), Some(10.0));
+        assert_eq!(eta_seconds(10.0, 0.0), None);
+        assert_eq!(eta_seconds(10.0, 1.0), Some(0.0));
+        assert_eq!(batch_exit_code(0), 0);
+        assert_eq!(batch_exit_code(2), 1);
+        assert_eq!(fmt_clock(65.0), "1:05");
+        assert_eq!(fmt_clock(3661.0), "1:01:01");
     }
 }

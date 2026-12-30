@@ -355,7 +355,7 @@ impl Model {
 /// Fields are named by their width multiple: a = 4*width per token,
 /// b/c/d = 2*width, e/f/g = width. Every buffer is fully written
 /// before it is read within a window.
-struct Scratch {
+pub struct Scratch {
     a: Vec<f32>,
     b: Vec<f32>,
     d: Vec<f32>,
@@ -795,7 +795,7 @@ impl Model {
 impl Model {
     /// Voice for one window of model-rate audio (any length up to the
     /// chunk size; longer input is the caller's render loop).
-    fn forward_window(&self, audio: &[f32], policy: Policy, scratch: &mut Scratch) -> Vec<f32> {
+    pub fn forward_window(&self, audio: &[f32], policy: Policy, scratch: &mut Scratch) -> Vec<f32> {
         // Digital-silence windows need no inference: the voice is
         // silence and the background keeps the (silent) input.
         if audio.iter().all(|v| v.abs() < 1e-5) {
@@ -896,54 +896,366 @@ impl Model {
     }
 
     /// Renders model-rate mono audio in overlapping windows with the
-    /// upstream linear crossfade. The last window ends at the clip
-    /// end; a clip no longer than one window is a single pass.
+    /// upstream linear crossfade, streaming through `WindowRenderer`
+    /// so batch and streaming output are the same samples.
     fn render(&self, audio: &[f32], policy: Policy, overlap_seconds: Option<f64>, progress: &dyn Fn(usize, usize)) -> Vec<f32> {
-        let sr = self.config.sample_rate as f64;
-        let chunk = (self.config.chunk_seconds * sr) as usize;
-        let overlap = ((overlap_seconds.unwrap_or(self.config.overlap_seconds) * sr) as usize).min(chunk / 2);
-        let n = audio.len();
-        let frames = fft::frame_count(chunk.min(n), self.config.hop_length);
-        let mut scratch = Scratch::new(self.edges.len() * frames, self.config.width);
-        if n <= chunk {
-            progress(1, 1);
-            return self.forward_window(audio, policy, &mut scratch);
-        }
-        let mut out = vec![0.0f32; n];
-        let mut weight = vec![0.0f32; n];
-        let mut starts: Vec<usize> = (0..n - chunk).step_by(chunk - overlap).collect();
-        starts.push(n - chunk);
-        for (index, &start) in starts.iter().enumerate() {
-            progress(index + 1, starts.len());
-            let voice = self.forward_window(&audio[start..start + chunk], policy, &mut scratch);
-            let mut w = vec![1.0f32; chunk];
-            if index > 0 {
-                let fade_in = starts[index - 1] + chunk - overlap - start;
-                for v in &mut w[..fade_in] {
-                    *v = 0.0;
-                }
-                if overlap > 0 {
-                    for i in 0..overlap {
-                        w[fade_in + i] = i as f32 / (overlap - 1).max(1) as f32;
-                    }
-                }
-            }
-            if overlap > 0 && start + chunk < n {
-                for i in 0..overlap {
-                    w[chunk - overlap + i] = 1.0 - i as f32 / (overlap - 1).max(1) as f32;
-                }
-            }
-            for i in 0..chunk {
-                out[start + i] += voice[i] * w[i];
-                weight[start + i] += w[i];
-            }
-        }
-        for i in 0..n {
-            out[i] /= weight[i].max(1e-6);
-        }
+        let options = IsolateOptions { policy, background: true, overlap_seconds };
+        let mut renderer = self.renderer(options, Some(audio.len() as u64));
+        let mut scratch = self.window_scratch();
+        let report = |done: usize, total: Option<usize>, _flushed: u64| progress(done, total.unwrap_or(done));
+        let mut out = renderer.push(audio, &mut |window| self.forward_window(window, policy, &mut scratch), &report);
+        out.extend_from_slice(&renderer.finish(&mut |window| self.forward_window(window, policy, &mut scratch), &report));
         out
     }
 
+    /// Window geometry for a streaming run. `total_model_samples`
+    /// is the exact model-rate length when the container states the
+    /// duration; pass None to stream an unknown-length input (the
+    /// final aligned window is then chosen at end of stream, with
+    /// the same crossfade as the batch render).
+    pub fn renderer(&self, options: IsolateOptions, total_model_samples: Option<u64>) -> WindowRenderer {
+        let sr = self.config.sample_rate as f64;
+        let chunk = (self.config.chunk_seconds * sr) as usize;
+        let overlap = ((options.overlap_seconds.unwrap_or(self.config.overlap_seconds) * sr) as usize).min(chunk / 2);
+        WindowRenderer::new(chunk, overlap, total_model_samples)
+    }
+
+    pub fn chunk_samples(&self) -> usize {
+        (self.config.chunk_seconds * self.config.sample_rate as f64) as usize
+    }
+
+    /// Activation buffers sized for one full window.
+    pub fn window_scratch(&self) -> Scratch {
+        let frames = fft::frame_count(self.chunk_samples(), self.config.hop_length);
+        Scratch::new(self.edges.len() * frames, self.config.width)
+    }
+}
+
+/// Serializable renderer state for checkpoint/resume.
+#[derive(Debug, Clone)]
+pub struct RendererState {
+    pub pending: Vec<f32>,
+    pub pending_base: u64,
+    pub received: u64,
+    pub next_start: u64,
+    pub prev_start: Option<u64>,
+    pub windows_done: usize,
+    pub acc: Vec<f32>,
+    pub weight: Vec<f32>,
+    pub acc_base: u64,
+}
+
+/// Streaming overlapping-window render with the upstream linear
+/// crossfade. Input is pushed in bounded chunks; finalized voice
+/// samples come back as soon as no future window can touch them.
+/// Buffers hold about two windows regardless of stream length.
+///
+/// Window starts match the batch render exactly: stride steps from
+/// zero, last window ending at the stream end. With an unknown
+/// total, a regular window runs only once more audio exists beyond
+/// it (proving it is not the final window), and the final aligned
+/// window is picked in `finish`.
+pub struct WindowRenderer {
+    chunk: usize,
+    overlap: usize,
+    stride: usize,
+    total: Option<u64>,
+    pending: Vec<f32>,
+    pending_base: u64,
+    received: u64,
+    next_start: u64,
+    prev_start: Option<u64>,
+    windows_done: usize,
+    acc: Vec<f32>,
+    weight: Vec<f32>,
+    acc_base: u64,
+    finished: bool,
+}
+
+impl WindowRenderer {
+    pub fn new(chunk: usize, overlap: usize, total: Option<u64>) -> WindowRenderer {
+        let overlap = overlap.min(chunk / 2);
+        WindowRenderer {
+            chunk,
+            overlap,
+            stride: chunk - overlap,
+            total,
+            pending: Vec::new(),
+            pending_base: 0,
+            received: 0,
+            next_start: 0,
+            prev_start: None,
+            windows_done: 0,
+            acc: Vec::new(),
+            weight: Vec::new(),
+            acc_base: 0,
+            finished: false,
+        }
+    }
+
+    pub fn restore(chunk: usize, overlap: usize, total: Option<u64>, state: RendererState) -> WindowRenderer {
+        let mut renderer = WindowRenderer::new(chunk, overlap, total);
+        renderer.pending = state.pending;
+        renderer.pending_base = state.pending_base;
+        renderer.received = state.received;
+        renderer.next_start = state.next_start;
+        renderer.prev_start = state.prev_start;
+        renderer.windows_done = state.windows_done;
+        renderer.acc = state.acc;
+        renderer.weight = state.weight;
+        renderer.acc_base = state.acc_base;
+        renderer
+    }
+
+    pub fn snapshot(&self) -> RendererState {
+        RendererState {
+            pending: self.pending.clone(),
+            pending_base: self.pending_base,
+            received: self.received,
+            next_start: self.next_start,
+            prev_start: self.prev_start,
+            windows_done: self.windows_done,
+            acc: self.acc.clone(),
+            weight: self.weight.clone(),
+            acc_base: self.acc_base,
+        }
+    }
+
+    pub fn chunk(&self) -> usize {
+        self.chunk
+    }
+    pub fn overlap(&self) -> usize {
+        self.overlap
+    }
+    pub fn windows_done(&self) -> usize {
+        self.windows_done
+    }
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+    /// Model-rate samples already emitted (finalized).
+    pub fn flushed(&self) -> u64 {
+        self.acc_base
+    }
+    pub fn windows_total(&self) -> Option<usize> {
+        self.total.map(|total| self.starts_total(total))
+    }
+
+    fn regular_starts(&self, total: u64) -> usize {
+        if total <= self.chunk as u64 {
+            0
+        } else {
+            ((total - self.chunk as u64 - 1) / self.stride as u64 + 1) as usize
+        }
+    }
+    fn starts_total(&self, total: u64) -> usize {
+        if total <= self.chunk as u64 {
+            1
+        } else {
+            self.regular_starts(total) + 1
+        }
+    }
+    fn start_at(&self, index: usize, total: u64) -> u64 {
+        if total <= self.chunk as u64 {
+            0
+        } else if index < self.regular_starts(total) {
+            index as u64 * self.stride as u64
+        } else {
+            total - self.chunk as u64
+        }
+    }
+
+    fn flush_to(&mut self, bound: u64) -> Vec<f32> {
+        let bound = bound.min(self.acc_base + self.acc.len() as u64);
+        if bound <= self.acc_base {
+            return Vec::new();
+        }
+        let count = (bound - self.acc_base) as usize;
+        let out: Vec<f32> = (0..count)
+            .map(|i| self.acc[i] / self.weight[i].max(1e-6))
+            .collect();
+        self.acc.drain(..count);
+        self.weight.drain(..count);
+        self.acc_base = bound;
+        out
+    }
+
+    fn trim_pending(&mut self) {
+        // Keep the last window of input even with a stated total:
+        // if the container overstated the duration, finish() still
+        // needs those samples for the true final window.
+        let keep_from = self
+            .next_start
+            .min(self.received.saturating_sub(self.chunk as u64));
+        if keep_from > self.pending_base {
+            let drop = ((keep_from - self.pending_base) as usize).min(self.pending.len());
+            self.pending.drain(..drop);
+            self.pending_base += drop as u64;
+        }
+    }
+
+    /// Runs one window and returns newly finalized samples.
+    fn process(
+        &mut self,
+        start: u64,
+        len: usize,
+        is_final: bool,
+        forward: &mut dyn FnMut(&[f32]) -> Vec<f32>,
+        progress: &dyn Fn(usize, Option<usize>, u64),
+    ) -> Vec<f32> {
+        let offset = (start - self.pending_base) as usize;
+        let voice = forward(&self.pending[offset..offset + len]);
+        debug_assert_eq!(voice.len(), len);
+        let mut w = vec![1.0f32; len];
+        if let Some(prev) = self.prev_start {
+            let fade_in = (prev + self.chunk as u64).saturating_sub(self.overlap as u64 + start) as usize;
+            for v in &mut w[..fade_in.min(len)] {
+                *v = 0.0;
+            }
+            if self.overlap > 0 {
+                for i in 0..self.overlap {
+                    if fade_in + i < len {
+                        w[fade_in + i] = i as f32 / (self.overlap - 1).max(1) as f32;
+                    }
+                }
+            }
+        }
+        if !is_final && self.overlap > 0 && len >= self.overlap {
+            for i in 0..self.overlap {
+                w[len - self.overlap + i] =
+                    1.0 - i as f32 / (self.overlap - 1).max(1) as f32;
+            }
+        }
+        let acc_offset = (start - self.acc_base) as usize;
+        if self.acc.len() < acc_offset + len {
+            self.acc.resize(acc_offset + len, 0.0);
+            self.weight.resize(acc_offset + len, 0.0);
+        }
+        for i in 0..len {
+            self.acc[acc_offset + i] += voice[i] * w[i];
+            self.weight[acc_offset + i] += w[i];
+        }
+        self.prev_start = Some(start);
+        self.windows_done += 1;
+        self.next_start = match self.total {
+            Some(total) => {
+                if self.windows_done < self.starts_total(total) {
+                    self.start_at(self.windows_done, total)
+                } else {
+                    total
+                }
+            }
+            None => self.windows_done as u64 * self.stride as u64,
+        };
+        let bound = if is_final {
+            self.total.unwrap_or(self.received)
+        } else {
+            match self.total {
+                Some(_) => self.next_start,
+                // The final window may start before the next regular
+                // start; only samples no future window can touch
+                // are final. Future starts are >= received - chunk.
+                None => self
+                    .next_start
+                    .min(self.received.saturating_sub(self.chunk as u64)),
+            }
+        };
+        progress(self.windows_done, self.windows_total(), bound);
+        let out = self.flush_to(bound);
+        self.trim_pending();
+        out
+    }
+
+    /// Pushes model-rate input; returns finalized voice samples.
+    /// `progress(windows_done, windows_total, flushed)` fires after each
+    /// window; the total is None while the length is unknown.
+    pub fn push(
+        &mut self,
+        samples: &[f32],
+        forward: &mut dyn FnMut(&[f32]) -> Vec<f32>,
+        progress: &dyn Fn(usize, Option<usize>, u64),
+    ) -> Vec<f32> {
+        self.pending.extend_from_slice(samples);
+        self.received += samples.len() as u64;
+        let mut out = Vec::new();
+        loop {
+            match self.total {
+                Some(total) => {
+                    if self.windows_done >= self.starts_total(total) {
+                        break;
+                    }
+                    let start = self.next_start;
+                    let len = if total <= self.chunk as u64 {
+                        total as usize
+                    } else {
+                        self.chunk
+                    };
+                    if self.received < start + len as u64 {
+                        break;
+                    }
+                    let is_final = self.windows_done + 1 >= self.starts_total(total);
+                    out.extend_from_slice(&self.process(start, len, is_final, forward, progress));
+                }
+                None => {
+                    let start = self.next_start;
+                    // A regular window is certain only once audio
+                    // exists beyond it; otherwise it might be the
+                    // final aligned window, chosen in finish().
+                    if self.received <= start + self.chunk as u64 {
+                        break;
+                    }
+                    out.extend_from_slice(&self.process(start, self.chunk, false, forward, progress));
+                }
+            }
+        }
+        if self.total.is_none() && self.windows_done > 0 {
+            let bound = self
+                .next_start
+                .min(self.received.saturating_sub(self.chunk as u64));
+            out.extend_from_slice(&self.flush_to(bound));
+        }
+        self.trim_pending();
+        out
+    }
+
+    /// Ends the stream: runs the remaining window(s) and returns
+    /// the tail. Total emitted samples equal total pushed samples.
+    pub fn finish(
+        &mut self,
+        forward: &mut dyn FnMut(&[f32]) -> Vec<f32>,
+        progress: &dyn Fn(usize, Option<usize>, u64),
+    ) -> Vec<f32> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        let total = self.received;
+        self.total = Some(total);
+        let mut out = Vec::new();
+        if total == 0 {
+            return out;
+        }
+        while self.windows_done < self.starts_total(total) {
+            let start = self.start_at(self.windows_done, total);
+            if Some(start) <= self.prev_start && self.windows_done > 0 {
+                break;
+            }
+            self.next_start = start;
+            let start = start.max(self.pending_base);
+            let len = if total <= self.chunk as u64 {
+                total as usize
+            } else {
+                (self.chunk as u64).min(total - start) as usize
+            };
+            let is_final = self.windows_done + 1 >= self.starts_total(total);
+            out.extend_from_slice(&self.process(start, len, is_final, forward, progress));
+        }
+        out.extend_from_slice(&self.flush_to(total));
+        out
+    }
+}
+
+impl Model {
     /// Isolates mono audio at any sample rate. The voice comes back
     /// at the input rate and length; the background is the input
     /// minus the voice, so the two stems sum to the input exactly.
@@ -951,7 +1263,7 @@ impl Model {
         self.isolate_with_progress(audio, options, &|_, _| {})
     }
 
-    /// Like `isolate`, reporting (window, windows) before each window.
+    /// Like `isolate`, reporting (windows done, windows) after each window.
     pub fn isolate_with_progress(
         &self,
         audio: &Audio,
@@ -1034,6 +1346,63 @@ mod tests {
                 let mean = (0..seq).map(|j| (j * hd + d) as f32).sum::<f32>() / seq as f32;
                 assert!((out[t * width + d] - mean).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn streaming_renderer_reconstructs_identity() {
+        // Identity forward: crossfade weights must sum back to the
+        // input for every length, known or unknown total, chunked
+        // pushes, and zero overlap.
+        for overlap in [50usize, 0, 400] {
+            for len in [1usize, 100, 799, 800, 801, 1500, 2400, 5000, 12345] {
+                let x: Vec<f32> = (0..len).map(|i| (i as f32 * 0.013).sin()).collect();
+                for known in [true, false] {
+                    let total = if known { Some(len as u64) } else { None };
+                    let mut renderer = WindowRenderer::new(800, overlap, total);
+                    let mut got = Vec::new();
+                    let mut at = 0;
+                    while at < len {
+                        let end = (at + 137).min(len);
+                        got.extend_from_slice(&renderer.push(
+                            &x[at..end],
+                            &mut |w: &[f32]| w.to_vec(),
+                            &|_, _, _| {},
+                        ));
+                        at = end;
+                    }
+                    got.extend_from_slice(&renderer.finish(&mut |w: &[f32]| w.to_vec(), &|_, _, _| {}));
+                    assert_eq!(got.len(), len, "overlap {overlap} len {len} known {known}");
+                    for (i, (a, b)) in got.iter().zip(&x).enumerate() {
+                        assert!((a - b).abs() < 1e-5, "overlap {overlap} len {len} known {known} at {i}: {a} vs {b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_renderer_snapshot_restore() {
+        let len = 5000usize;
+        let x: Vec<f32> = (0..len).map(|i| (i as f32 * 0.021).cos()).collect();
+        let run = |restore_at: Option<usize>| -> Vec<f32> {
+            let mut renderer = WindowRenderer::new(800, 50, None);
+            let mut got = Vec::new();
+            let split = restore_at.unwrap_or(len);
+            got.extend_from_slice(&renderer.push(&x[..split], &mut |w: &[f32]| w.iter().map(|v| v * 2.0).collect(), &|_, _, _| {}));
+            if restore_at.is_some() {
+                renderer = WindowRenderer::restore(800, 50, None, renderer.snapshot());
+            }
+            got.extend_from_slice(&renderer.push(&x[split..], &mut |w: &[f32]| w.iter().map(|v| v * 2.0).collect(), &|_, _, _| {}));
+            got.extend_from_slice(&renderer.finish(&mut |w: &[f32]| w.iter().map(|v| v * 2.0).collect(), &|_, _, _| {}));
+            got
+        };
+        let whole = run(None);
+        for split in [100usize, 900, 2000, 4999] {
+            assert_eq!(run(Some(split)), whole, "split {split}");
+        }
+        for (a, b) in whole.iter().zip(&x) {
+            assert!((a - 2.0 * b).abs() < 1e-5);
         }
     }
 }

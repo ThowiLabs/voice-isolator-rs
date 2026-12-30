@@ -14,34 +14,71 @@ decoder heads predicting a bounded complex mask and residual.
 
 ```sh
 voice-isolator-rs song.mp3
-voice-isolator-rs interview.wav --policy both --json
-voice-isolator-rs clip.wav -o voice.wav --background rest.wav --threads 4
-voice-isolator-rs clip.wav --no-background
+voice-isolator-rs interview.m4a --policy both --json
+voice-isolator-rs clip.flac -o voice.wav --background rest.wav --threads 4
+voice-isolator-rs a.mp3 b.ogg c.wav --out-dir stems/ --jobs 2
+voice-isolator-rs three-hour-talk.wav --resume   # after an interruption
 ```
 
-Input is MP3 or WAV (any sample rate, mono or stereo; channels are
-averaged). The voice and background stems are written as mono
-float32 WAV at the input sample rate and length, and sum back to the
-input exactly. Defaults: `<input>.voice.wav` and
-`<input>.background.wav` beside the input.
+Input formats are detected by content, not extension: WAV, MP3,
+M4A/AAC/MP4, FLAC, OGG/Vorbis, AIFF and ALAC/CAF, at any sample
+rate, mono or multichannel (channels are averaged). Unsupported or
+damaged files fail with a clear error; a batch keeps going past a
+failed file and reports it in the summary.
 
-Options:
+Recordings of any length stream window by window: decoding,
+resampling, inference and WAV writing all move in bounded chunks,
+so memory stays roughly constant whether the input is a minute or
+ten hours. The voice and background stems are mono WAV at the
+input sample rate and length and sum back to the input. Defaults:
+`<input>.voice.wav` and `<input>.background.wav` beside the input,
+or inside `--out-dir`.
 
-- `-o, --output <path>` voice output path
-- `--background <path>` background output path
+Output format (`--output-format auto|float32|pcm16`): auto keeps
+float32 for recordings up to 30 minutes (exact stem sum, no
+clipping) and switches to 16-bit PCM beyond that, or when the
+duration is unknown. Very long outputs use RF64 WAV headers past
+the classic 4 GiB limit. Clipped samples in 16-bit output are
+counted and reported, never silent.
+
+Long runs checkpoint after every window (default on from
+10 minutes, `--checkpoint` / `--no-checkpoint` to force): stems
+grow in `.partial` files beside a `.checkpoint` state file, and
+`--resume` continues an interrupted run exactly where it stopped
+instead of starting over. A checkpoint that does not match the
+input, model or options is rejected with the differing field
+named. Checkpoints and partials are removed on success.
+
+## Options
+
+- `-o, --output <path>` voice output WAV (single input only)
+- `--background <path>` background output WAV (single input only)
 - `--no-background` skip the background stem
-- `--policy foreground|both` keep the main foreground voice only, or
-  all voices
+- `--out-dir <dir>` write stems into this directory (created if
+  missing)
+- `--jobs <n>` files processed in parallel (default 1; each job
+  needs roughly 0.7 GB of RAM on top of the shared model)
+- `--policy foreground|both` keep the main foreground voice only,
+  or all voices
 - `--model <path>` model file (`.viq` or the official
   `denoiser.safetensors`); default `models/denoiser-q4.viq` beside
   the executable, then `./models/denoiser-q4.viq`
-- `--threads <n>` worker threads (default: all cores)
-- `--json` print run metrics as JSON on stdout (duration, load and
-  process seconds, realtime factor, RMS/peak per stem)
+- `--threads <n>` worker threads per file (default: all cores
+  divided by `--jobs`)
+- `--overlap <seconds>` window overlap (default 0.5)
+- `--output-format auto|float32|pcm16` stem encoding (see above)
+- `--checkpoint`, `--no-checkpoint`, `--resume` resume state (see
+  above)
+- `--json` print JSON-lines events on stdout: `file_start`,
+  `progress` after every window (percent, elapsed, ETA, batch
+  percent and ETA), `file_done` with run metrics, `file_error`,
+  and a final `batch_done` summary
 - `-h, --help`, `-V, --version`
 
-Exit codes: 0 success, 1 runtime error, 2 usage error. Progress and
-human-readable results go to stderr.
+Progress with percent and ETA (from the measured rate) goes to
+stderr, per file and for the batch, with a heartbeat between
+windows. Exit codes: 0 every file succeeded, 1 any file failed
+(the rest still complete), 2 usage error.
 
 ## Model
 
@@ -53,14 +90,14 @@ with the built-in converter (no Python):
 voice-isolator-rs convert denoiser.safetensors models/denoiser-q4.viq --recipe mixed
 ```
 
-Recipes: `mixed` (backbone q4, encoders and decoder heads q8, norms,
-biases, embeddings and Mamba rates f32), `q4` (every matrix q4),
-`q8` (every matrix q8), `f32` (no quantization). Quantization is
-symmetric block codes: blocks of 32 along the input dimension, one
-f32 scale per block. The vocals branch of the checkpoint is not
-carried into `.viq` files; this build covers the foreground and both
-policies. Passing the official `denoiser.safetensors` with `--model`
-runs the fp32 reference path.
+Recipes: `mixed` (backbone q4, encoders and decoder heads q8),
+`q4` (every matrix q4), `q8` (every matrix q8), `f32` (no
+quantization). Quantization is symmetric block codes: blocks of 32
+along the input dimension, one f32 scale per block. The vocals
+branch of the checkpoint is not carried into `.viq` files; this
+build covers the foreground and both policies. Passing the
+official `denoiser.safetensors` with `--model` runs the fp32
+reference path.
 
 ## Performance
 
@@ -78,9 +115,9 @@ scripts/package.sh   # dist/voice-isolator-rs/ with binary + model
 ```
 
 The only third-party dependency is symphonia (pure Rust, MPL-2.0)
-for MP3 decoding. Everything else — GEMM, scan, attention, FFT/STFT,
-resampling, WAV I/O, quantization, JSON — is implemented in this
-repository.
+for audio decoding. Everything else — GEMM, scan, attention,
+FFT/STFT, resampling, WAV I/O, quantization, JSON — is implemented
+in this repository.
 
 ## License
 

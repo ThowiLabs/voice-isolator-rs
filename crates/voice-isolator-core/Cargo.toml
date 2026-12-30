@@ -6,7 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-# Pure-Rust MP3 decoding. Writing an MP3 decoder by hand is not the
+# Pure-Rust audio decoding (MP3, AAC/MP4, FLAC, OGG/Vorbis, AIFF,
+# ALAC/CAF, WAV variants). Writing decoders by hand is not the
 # product; everything else in this crate is dependency-free.
 # MPL-2.0. See AGENTS.md.
-symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "id3v2"] }
+symphonia = { version = "0.6.1", default-features = false, features = [
+    "mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "aiff", "alac",
+    "caf", "wav", "pcm", "adpcm", "id3v2",
+] }
