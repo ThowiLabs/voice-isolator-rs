@@ -4,6 +4,7 @@
 //! any file failed), 2 usage error. Human progress goes to stderr;
 //! --json prints structured JSON-lines events on stdout.
 
+mod executor;
 mod pipeline;
 
 use pipeline::{
@@ -18,12 +19,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use voice_isolator_core::audio::{probe_audio, WavFormat};
 use voice_isolator_core::json::quote;
-use voice_isolator_core::{convert_model, kernels, Model, Policy, Recipe};
+use executor::{cpu_specs, cuda_spec, SlotSpec, WindowPool};
+use voice_isolator_core::{
+    convert_model, kernels, precision_from_env, probe_gpus, DeviceChoice, GpuEngine, Model,
+    Policy, Recipe,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HELP: &str = "\
-voice-isolator-rs - isolate the voice from a recording, CPU only
+voice-isolator-rs - isolate the voice from a recording, CPU or CUDA GPU
 
 USAGE:
     voice-isolator-rs <input> [<input> ...] [options]
@@ -51,6 +56,13 @@ OPTIONS:
                               executable, then ./models/denoiser-q4.viq
         --threads <n>         Worker threads per file (default: all
                               cores divided by --jobs)
+        --device <name>       auto (default), cpu, cuda or cuda:N.
+                              Auto uses the first CUDA GPU when the
+                              NVIDIA driver and a supported GPU
+                              (compute capability 7.5+) are present
+                              and falls back to CPU otherwise, with
+                              a warning. The device actually used
+                              is reported in --json events
         --overlap <seconds>   Window overlap (default: 0.5, model
                               config is 2; smaller is faster)
         --output-format <f>   auto (default), float32 or pcm16.
@@ -89,6 +101,7 @@ struct Args {
     overlap: Option<f64>,
     model: Option<PathBuf>,
     threads: usize,
+    device: DeviceChoice,
     output_format: OutputFormatChoice,
     checkpoint: CheckpointMode,
     resume: bool,
@@ -251,6 +264,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         overlap: Some(0.5),
         model: None,
         threads: 0,
+        device: DeviceChoice::Auto,
         output_format: OutputFormatChoice::Auto,
         checkpoint: CheckpointMode::Auto,
         resume: false,
@@ -316,6 +330,10 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
                         WavFormat::from_name(&v).map_err(|e| usage_error(&e.to_string()))?,
                     ),
                 };
+            }
+            "--device" => {
+                let v = value("--device")?;
+                args.device = DeviceChoice::parse(&v).map_err(|e| usage_error(&e))?;
             }
             "--checkpoint" => args.checkpoint = CheckpointMode::On,
             "--no-checkpoint" => args.checkpoint = CheckpointMode::Off,
@@ -408,6 +426,8 @@ struct Reporter {
     load_seconds: f64,
     threads_per_file: usize,
     jobs: usize,
+    device: String,
+    device_warning: Option<String>,
     state: Mutex<ReporterState>,
 }
 
@@ -421,6 +441,8 @@ impl Reporter {
         load_seconds: f64,
         threads_per_file: usize,
         jobs: usize,
+        device: String,
+        device_warning: Option<String>,
     ) -> Reporter {
         let total_files = durations.len();
         Reporter {
@@ -432,6 +454,8 @@ impl Reporter {
             load_seconds,
             threads_per_file,
             jobs,
+            device,
+            device_warning,
             state: Mutex::new(ReporterState {
                 started: Instant::now(),
                 durations,
@@ -481,7 +505,7 @@ impl Reporter {
                 state.last_print = Instant::now();
                 if self.json {
                     self.print_json(format!(
-                        "{{\"event\":\"file_start\",\"index\":{},\"total_files\":{},\"input\":{},\"input_format\":{},\"sample_rate\":{},\"channels\":{},\"duration_seconds\":{},\"output_format\":{},\"resumed\":{},\"windows_total\":{}}}",
+                        "{{\"event\":\"file_start\",\"index\":{},\"total_files\":{},\"input\":{},\"input_format\":{},\"sample_rate\":{},\"channels\":{},\"duration_seconds\":{},\"output_format\":{},\"resumed\":{},\"windows_total\":{},\"device\":{}}}",
                         index + 1,
                         self.total_files,
                         quote(&input.display().to_string()),
@@ -492,6 +516,7 @@ impl Reporter {
                         quote(start.output_format.name()),
                         start.resumed,
                         start.windows_total.map(|n| n.to_string()).unwrap_or_else(|| "null".into()),
+                        quote(&self.device),
                     ));
                 } else {
                     let duration = start
@@ -584,7 +609,7 @@ impl Reporter {
         };
         if self.json {
             self.print_json(format!(
-                "{{\"event\":\"file_done\",\"index\":{},\"total_files\":{},\"input\":{},\"output\":{},\"background\":{},\"policy\":{},\"model\":{},\"model_format\":{},\"input_format\":{},\"output_format\":{},\"sample_rate\":{},\"channels\":{},\"duration_seconds\":{:.3},\"load_seconds\":{:.3},\"process_seconds\":{:.3},\"realtime_factor\":{:.3},\"threads\":{},\"jobs\":{},\"windows\":{},\"peak_rss_mb\":{:.1},\"voice_rms\":{:.6},\"voice_peak\":{:.6},\"background_rms\":{:.6},\"background_peak\":{:.6},\"clipped_samples\":{},\"skipped_packets\":{},\"resumed\":{},\"warning\":{}}}",
+                "{{\"event\":\"file_done\",\"index\":{},\"total_files\":{},\"input\":{},\"output\":{},\"background\":{},\"policy\":{},\"model\":{},\"model_format\":{},\"input_format\":{},\"output_format\":{},\"sample_rate\":{},\"channels\":{},\"duration_seconds\":{:.3},\"load_seconds\":{:.3},\"process_seconds\":{:.3},\"realtime_factor\":{:.3},\"threads\":{},\"jobs\":{},\"device\":{},\"windows\":{},\"peak_rss_mb\":{:.1},\"voice_rms\":{:.6},\"voice_peak\":{:.6},\"background_rms\":{:.6},\"background_peak\":{:.6},\"clipped_samples\":{},\"skipped_packets\":{},\"resumed\":{},\"warning\":{}}}",
                 index + 1,
                 self.total_files,
                 quote(&result.input.display().to_string()),
@@ -603,6 +628,7 @@ impl Reporter {
                 rtf,
                 self.threads_per_file,
                 self.jobs,
+                quote(&result.device),
                 result.windows,
                 peak_rss_mb(),
                 result.voice_rms,
@@ -703,7 +729,7 @@ impl Reporter {
                 })
                 .collect();
             self.print_json(format!(
-                "{{\"event\":\"batch_done\",\"ok\":{},\"failed\":{},\"total\":{},\"seconds\":{:.3},\"load_seconds\":{:.3},\"exit_code\":{},\"peak_rss_mb\":{:.1},\"failures\":[{}]}}",
+                "{{\"event\":\"batch_done\",\"ok\":{},\"failed\":{},\"total\":{},\"seconds\":{:.3},\"load_seconds\":{:.3},\"exit_code\":{},\"peak_rss_mb\":{:.1},\"device\":{},\"device_warning\":{},\"failures\":[{}]}}",
                 ok,
                 failed,
                 self.total_files,
@@ -711,21 +737,80 @@ impl Reporter {
                 self.load_seconds,
                 batch_exit_code(failed),
                 peak_rss_mb(),
+                quote(&self.device),
+                self.device_warning.as_ref().map(|w| quote(w)).unwrap_or_else(|| "null".into()),
                 failure_list.join(","),
             ));
         }
         eprintln!(
-            "batch: {ok} ok, {failed} failed, {} total in {} (model load {:.2} s, {} job(s) x {} thread(s), peak RSS {:.0} MB)",
+            "batch: {ok} ok, {failed} failed, {} total in {} (model load {:.2} s, {} job(s) x {} thread(s), device {}, peak RSS {:.0} MB)",
             self.total_files,
             fmt_clock(seconds),
             self.load_seconds,
             self.jobs,
             self.threads_per_file,
+            self.device,
             peak_rss_mb(),
         );
         for (input, error) in failures {
             eprintln!("failed: {}: {error}", input.display());
         }
+    }
+}
+
+/// Resolves --device into executor slots. Any CUDA problem (no
+/// driver, no supported GPU, module or allocation failure) falls
+/// back to CPU with a warning that is printed and reported in
+/// --json; the run never fails just because the GPU path did.
+fn resolve_devices(
+    choice: &DeviceChoice,
+    model: &Model,
+    jobs: usize,
+) -> (Vec<SlotSpec>, String, Option<String>) {
+    let cpu = |warning: Option<String>| (cpu_specs(jobs), "cpu".to_string(), warning);
+    let wanted: Option<Vec<usize>> = match choice {
+        DeviceChoice::Cpu => return cpu(None),
+        DeviceChoice::Auto => None,
+        DeviceChoice::Cuda(indices) => Some(indices.clone()),
+    };
+    let gpus = match probe_gpus() {
+        Ok(gpus) => gpus,
+        Err(e) => return cpu(Some(format!("CUDA unavailable ({e}); using CPU"))),
+    };
+    let picked = match &wanted {
+        None => gpus.iter().find(|gpu| gpu.supported()),
+        Some(indices) => indices
+            .iter()
+            .find_map(|index| gpus.iter().find(|gpu| gpu.index == *index && gpu.supported())),
+    };
+    let gpu = match picked {
+        Some(gpu) => gpu.clone(),
+        None => {
+            let seen: Vec<String> = gpus
+                .iter()
+                .map(|gpu| {
+                    format!(
+                        "{} (compute {}.{})",
+                        gpu.label(),
+                        gpu.compute_capability.0,
+                        gpu.compute_capability.1
+                    )
+                })
+                .collect();
+            return cpu(Some(format!(
+                "no supported CUDA GPU (need compute capability 7.5+; found {}); using CPU",
+                seen.join(", ")
+            )));
+        }
+    };
+    let engine = match GpuEngine::new(model, gpu, precision_from_env()) {
+        Ok(engine) => engine,
+        Err(e) => return cpu(Some(format!("CUDA setup failed ({e}); using CPU"))),
+    };
+    let label = engine.label();
+    match cuda_spec(engine) {
+        Ok(spec) => (vec![spec], label, None),
+        Err(e) => cpu(Some(format!("CUDA setup failed ({e}); using CPU"))),
     }
 }
 
@@ -773,22 +858,14 @@ fn run(args: Args) -> i32 {
         eprintln!("model: {} ({})", model_path.display(), model.format());
     }
 
+    let (specs, device_label, device_warning) = resolve_devices(&args.device, &model, jobs);
+    if let Some(warning) = &device_warning {
+        eprintln!("warning: {warning}");
+    }
+    if !args.json {
+        eprintln!("device: {device_label}");
+    }
     let outputs = planned_outputs(&args);
-    let jobs_list: Vec<FileJob> = args
-        .inputs
-        .iter()
-        .zip(outputs)
-        .map(|(input, (voice_path, background_path))| FileJob {
-            input: input.clone(),
-            voice_path,
-            background_path,
-            policy: args.policy,
-            overlap: args.overlap,
-            output_format: args.output_format,
-            checkpoint: args.checkpoint,
-            resume: args.resume,
-        })
-        .collect();
     // Durations up front for batch percent/ETA; a file that does
     // not probe still goes through the pipeline, which reports the
     // same error as its file_error.
@@ -806,6 +883,8 @@ fn run(args: Args) -> i32 {
         load_seconds,
         threads_per_file,
         jobs,
+        device_label.clone(),
+        device_warning,
     ));
 
     let batch_start = Instant::now();
@@ -823,24 +902,46 @@ fn run(args: Args) -> i32 {
 
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Result<FileResult, String>>>> =
-        Mutex::new((0..jobs_list.len()).map(|_| None).collect());
+        Mutex::new((0..args.inputs.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
-        for _ in 0..jobs {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= jobs_list.len() {
-                    break;
-                }
-                let job = &jobs_list[index];
-                let report = |event: FileEvent| reporter.file_event(index, &job.input, event);
-                let outcome = process_file(job, &model, &model_path, &report);
-                match &outcome {
-                    Ok(result) => reporter.file_done(index, result),
-                    Err(error) => reporter.file_error(index, &job.input, error),
-                }
-                results.lock().unwrap()[index] = Some(outcome);
-            });
-        }
+        let mut pool = WindowPool::spawn(scope, &model, specs, device_label.clone());
+        pool.in_flight_limit = pool.slots.div_ceil(jobs).max(1);
+        let jobs_list: Vec<FileJob> = args
+            .inputs
+            .iter()
+            .zip(outputs)
+            .map(|(input, (voice_path, background_path))| FileJob {
+                input: input.clone(),
+                voice_path,
+                background_path,
+                policy: args.policy,
+                overlap: args.overlap,
+                output_format: args.output_format,
+                checkpoint: args.checkpoint,
+                resume: args.resume,
+                executor: pool.clone(),
+            })
+            .collect();
+        std::thread::scope(|inner| {
+            for _ in 0..jobs {
+                inner.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs_list.len() {
+                        break;
+                    }
+                    let job = &jobs_list[index];
+                    let report = |event: FileEvent| reporter.file_event(index, &job.input, event);
+                    let outcome = process_file(job, &model, &model_path, &report);
+                    match &outcome {
+                        Ok(result) => reporter.file_done(index, result),
+                        Err(error) => reporter.file_error(index, &job.input, error),
+                    }
+                    results.lock().unwrap()[index] = Some(outcome);
+                });
+            }
+        });
+        drop(jobs_list);
+        drop(pool);
     });
     stop_heartbeat.store(true, Ordering::Relaxed);
     let _ = heartbeat.join();
@@ -848,11 +949,11 @@ fn run(args: Args) -> i32 {
     let results = results.into_inner().unwrap();
     let mut ok = 0usize;
     let mut failures: Vec<(PathBuf, String)> = Vec::new();
-    for (job, outcome) in jobs_list.iter().zip(results) {
+    for (input, outcome) in args.inputs.iter().zip(results) {
         match outcome {
             Some(Ok(_)) => ok += 1,
-            Some(Err(error)) => failures.push((job.input.clone(), error)),
-            None => failures.push((job.input.clone(), "internal error: file was not processed".to_string())),
+            Some(Err(error)) => failures.push((input.clone(), error)),
+            None => failures.push((input.clone(), "internal error: file was not processed".to_string())),
         }
     }
     let failed = failures.len();
@@ -954,6 +1055,8 @@ mod tests {
             vec!["a.mp3", "--output-format", "mp3"],
             vec!["a.mp3", "--resume", "--no-checkpoint"],
             vec!["a.mp3", "--nope"],
+            vec!["a.mp3", "--device", "gpu"],
+            vec!["a.mp3", "--device", "cuda:x"],
             vec!["--json"],
             vec!["dir/a.mp3", "other/a.mp3", "--out-dir", "out"],
             vec!["a.mp3", "-o", "a.mp3"],

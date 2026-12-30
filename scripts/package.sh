@@ -2,7 +2,7 @@
 # Builds the self-contained package: binary + quantized model.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release --offline
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --offline
 mkdir -p dist/voice-isolator-rs/models
 cp target/release/voice-isolator-rs dist/voice-isolator-rs/
 if [ ! -f models/denoiser-q4.viq ]; then

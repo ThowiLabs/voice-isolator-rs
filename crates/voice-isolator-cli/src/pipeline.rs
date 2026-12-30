@@ -9,6 +9,9 @@ use std::time::{Instant, UNIX_EPOCH};
 use voice_isolator_core::audio::{
     AudioInfo, AudioReader, Resampler, ResamplerState, WavFormat, WavWriter,
 };
+use crate::executor::WindowPool;
+use std::collections::VecDeque;
+use std::sync::mpsc::Receiver;
 use voice_isolator_core::{IsolateOptions, Model, Policy, RendererState, WindowRenderer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,7 @@ pub struct FileJob {
     pub output_format: OutputFormatChoice,
     pub checkpoint: CheckpointMode,
     pub resume: bool,
+    pub executor: WindowPool,
 }
 
 pub struct FileStart {
@@ -77,6 +81,7 @@ pub struct FileResult {
     pub skipped_packets: u64,
     pub resumed: bool,
     pub warning: Option<String>,
+    pub device: String,
 }
 
 fn file_identity(path: &Path) -> (String, u64, i64) {
@@ -797,7 +802,9 @@ fn run_pipeline(
         }
     };
 
-    let mut scratch = model.window_scratch();
+    let executor = &job.executor;
+    let mut pending: VecDeque<(u64, bool, Receiver<Result<Vec<f32>, String>>)> =
+        VecDeque::new();
     let stride = (chunk - overlap_samples) as u64;
     let progress = |windows_done: usize, _total: Option<usize>, flushed: u64| {
         // Flushed samples lag one window behind on unknown-length
@@ -819,7 +826,9 @@ fn run_pipeline(
     };
 
     // Quarter-second native chunks: bounded buffers, and a
-    // checkpoint lands soon after each completed window.
+    // checkpoint lands soon after each completed window (after each
+    // completed batch of parallel windows when several are in
+    // flight; a resume recomputes at most that batch).
     let read_chunk = (info.sample_rate as usize / 4).max(1024);
     loop {
         let piece = run.reader.read_mono(read_chunk).map_err(|e| e.to_string())?;
@@ -843,14 +852,26 @@ fn run_pipeline(
         run.delay.extend_from_slice(&piece);
         let at_model_rate = run.resampler_in.push(&piece);
         if !at_model_rate.is_empty() {
-            let voice = run.renderer.push(
-                &at_model_rate,
-                &mut |window| model.forward_window(window, job.policy, &mut scratch),
-                &progress,
-            );
+            let voice = run.renderer.push_samples(&at_model_rate);
             run.emit_model_voice(&voice, None)?;
         }
-        if checkpoint_enabled && run.renderer.windows_done() > run.checkpointed_windows {
+        submit_available(&mut run, &mut pending, executor, job.policy);
+        while pending.len() >= executor.in_flight_limit {
+            collect_one(&mut run, &mut pending, &progress, None)?;
+            submit_available(&mut run, &mut pending, executor, job.policy);
+        }
+        if checkpoint_enabled
+            && run.renderer.windows_done() >= run.checkpointed_windows + executor.in_flight_limit
+            && run.renderer.windows_done() > run.checkpointed_windows
+        {
+            while !pending.is_empty() {
+                collect_one(&mut run, &mut pending, &progress, None)?;
+            }
+            save_checkpoint(&mut run, &identity, ckpt_path)?;
+        } else if checkpoint_enabled
+            && pending.is_empty()
+            && run.renderer.windows_done() > run.checkpointed_windows
+        {
             save_checkpoint(&mut run, &identity, ckpt_path)?;
         }
     }
@@ -865,17 +886,16 @@ fn run_pipeline(
     // of resampling round-off, as the batch path always did).
     let tail = run.resampler_in.finish();
     if !tail.is_empty() {
-        let voice = run.renderer.push(
-            &tail,
-            &mut |window| model.forward_window(window, job.policy, &mut scratch),
-            &progress,
-        );
+        let voice = run.renderer.push_samples(&tail);
         run.emit_model_voice(&voice, Some(actual_frames))?;
     }
-    let voice = run.renderer.finish(
-        &mut |window| model.forward_window(window, job.policy, &mut scratch),
-        &progress,
-    );
+    run.renderer.close_input();
+    submit_available(&mut run, &mut pending, executor, job.policy);
+    while !pending.is_empty() {
+        collect_one(&mut run, &mut pending, &progress, Some(actual_frames))?;
+        submit_available(&mut run, &mut pending, executor, job.policy);
+    }
+    let voice = run.renderer.flush_tail();
     run.emit_model_voice(&voice, Some(actual_frames))?;
     let native_tail = run.resampler_out.finish();
     run.write_native_voice(&native_tail, Some(actual_frames))?;
@@ -935,7 +955,41 @@ fn run_pipeline(
         skipped_packets: run.reader.skipped_packets(),
         resumed: false,
         warning,
+        device: job.executor.label.clone(),
     })
+}
+
+type PendingWindow = (u64, bool, Receiver<Result<Vec<f32>, String>>);
+
+fn submit_available(
+    run: &mut Run,
+    pending: &mut VecDeque<PendingWindow>,
+    executor: &WindowPool,
+    policy: Policy,
+) {
+    while pending.len() < executor.in_flight_limit {
+        match run.renderer.extract_window() {
+            Some(window) => {
+                let reply = executor.submit(window.audio, policy);
+                pending.push_back((window.start, window.is_final, reply));
+            }
+            None => break,
+        }
+    }
+}
+
+fn collect_one(
+    run: &mut Run,
+    pending: &mut VecDeque<PendingWindow>,
+    progress: &dyn Fn(usize, Option<usize>, u64),
+    target_frames: Option<u64>,
+) -> Result<(), String> {
+    let (start, is_final, reply) = pending.pop_front().expect("collect with none pending");
+    let voice = reply
+        .recv()
+        .map_err(|_| "window executor stopped unexpectedly".to_string())??;
+    let flushed = run.renderer.complete_window(start, is_final, &voice, progress);
+    run.emit_model_voice(&flushed, target_frames)
 }
 
 fn save_checkpoint(run: &mut Run, identity: &Identity, ckpt_path: &Path) -> Result<(), String> {

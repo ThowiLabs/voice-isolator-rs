@@ -33,7 +33,7 @@ impl Policy {
             Policy::Both => "both",
         }
     }
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Policy::Foreground => 0,
             Policy::Both => 1,
@@ -63,9 +63,9 @@ pub struct Stems {
     pub sample_rate: u32,
 }
 
-struct Linear {
-    pw: PackedWeight,
-    bias: Option<Vec<f32>>,
+pub(crate) struct Linear {
+    pub(crate) pw: PackedWeight,
+    pub(crate) bias: Option<Vec<f32>>,
 }
 
 impl Linear {
@@ -97,9 +97,9 @@ impl Linear {
     }
 }
 
-struct Norm {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
+pub(crate) struct Norm {
+    pub(crate) weight: Vec<f32>,
+    pub(crate) bias: Vec<f32>,
 }
 
 impl Norm {
@@ -120,13 +120,13 @@ impl Norm {
 }
 
 /// One pre-norm transformer layer (time or band axis; same shapes).
-struct AttnBlock {
-    norm1: Norm,
-    qkv: Linear,
-    proj: Linear,
-    norm2: Norm,
-    ffn_up: Linear,
-    ffn_down: Linear,
+pub(crate) struct AttnBlock {
+    pub(crate) norm1: Norm,
+    pub(crate) qkv: Linear,
+    pub(crate) proj: Linear,
+    pub(crate) norm2: Norm,
+    pub(crate) ffn_up: Linear,
+    pub(crate) ffn_down: Linear,
 }
 
 impl AttnBlock {
@@ -160,15 +160,15 @@ impl AttnBlock {
     }
 }
 
-struct MambaLayer {
-    in_proj: Linear,
-    conv_w_t: Vec<f32>, // [conv, inner] tap-major
-    conv_bias: Vec<f32>,
-    x_proj: Linear,
-    dt_proj: Linear,
-    a_t: Vec<f32>, // [state, inner], already -exp(A_log)
-    d: Vec<f32>,
-    out_proj: Linear,
+pub(crate) struct MambaLayer {
+    pub(crate) in_proj: Linear,
+    pub(crate) conv_w_t: Vec<f32>, // [conv, inner] tap-major
+    pub(crate) conv_bias: Vec<f32>,
+    pub(crate) x_proj: Linear,
+    pub(crate) dt_proj: Linear,
+    pub(crate) a_t: Vec<f32>, // [state, inner], already -exp(A_log)
+    pub(crate) d: Vec<f32>,
+    pub(crate) out_proj: Linear,
 }
 
 impl MambaLayer {
@@ -208,11 +208,11 @@ impl MambaLayer {
     }
 }
 
-struct BidirMamba {
-    forward: MambaLayer,
-    backward: MambaLayer,
-    output_proj: Linear,
-    norm: Norm,
+pub(crate) struct BidirMamba {
+    pub(crate) forward: MambaLayer,
+    pub(crate) backward: MambaLayer,
+    pub(crate) output_proj: Linear,
+    pub(crate) norm: Norm,
 }
 
 impl BidirMamba {
@@ -230,29 +230,29 @@ impl BidirMamba {
     }
 }
 
-enum Block {
+pub(crate) enum Block {
     Transformer { time: AttnBlock, band: AttnBlock },
     Mamba { time: BidirMamba, freq: BidirMamba },
 }
 
-struct Head {
-    norm: Norm,
-    hidden: Linear,
-    out: Linear,
+pub(crate) struct Head {
+    pub(crate) norm: Norm,
+    pub(crate) hidden: Linear,
+    pub(crate) out: Linear,
 }
 
 pub struct Model {
-    config: Config,
-    edges: Vec<(usize, usize)>,
-    encoders: Vec<(Norm, Linear)>,
+    pub(crate) config: Config,
+    pub(crate) edges: Vec<(usize, usize)>,
+    pub(crate) encoders: Vec<(Norm, Linear)>,
     /// Encoder bias + band embedding + policy row, per policy per band.
-    encoder_bias: [Vec<Vec<f32>>; 2],
-    blocks: Vec<Block>,
-    heads: Vec<Head>,
-    decoder_scale: Vec<f32>, // 1 + scale
-    decoder_shift: Vec<f32>,
-    window: Vec<f32>,
-    format: String,
+    pub(crate) encoder_bias: [Vec<Vec<f32>>; 2],
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) heads: Vec<Head>,
+    pub(crate) decoder_scale: Vec<f32>, // 1 + scale
+    pub(crate) decoder_shift: Vec<f32>,
+    pub(crate) window: Vec<f32>,
+    pub(crate) format: String,
 }
 
 impl Model {
@@ -966,10 +966,23 @@ pub struct WindowRenderer {
     next_start: u64,
     prev_start: Option<u64>,
     windows_done: usize,
+    /// Windows handed out by extract_window (completed or not).
+    extracted: usize,
+    prev_extracted: Option<u64>,
     acc: Vec<f32>,
     weight: Vec<f32>,
     acc_base: u64,
     finished: bool,
+}
+
+/// One extracted window ready for inference on any device. Windows
+/// may be computed in parallel but must be completed in extraction
+/// order so the crossfade accumulation matches the sequential
+/// render sample for sample.
+pub struct WindowJob {
+    pub start: u64,
+    pub is_final: bool,
+    pub audio: Vec<f32>,
 }
 
 impl WindowRenderer {
@@ -986,6 +999,8 @@ impl WindowRenderer {
             next_start: 0,
             prev_start: None,
             windows_done: 0,
+            extracted: 0,
+            prev_extracted: None,
             acc: Vec::new(),
             weight: Vec::new(),
             acc_base: 0,
@@ -1001,6 +1016,8 @@ impl WindowRenderer {
         renderer.next_start = state.next_start;
         renderer.prev_start = state.prev_start;
         renderer.windows_done = state.windows_done;
+        renderer.extracted = state.windows_done;
+        renderer.prev_extracted = state.prev_start;
         renderer.acc = state.acc;
         renderer.weight = state.weight;
         renderer.acc_base = state.acc_base;
@@ -1008,6 +1025,7 @@ impl WindowRenderer {
     }
 
     pub fn snapshot(&self) -> RendererState {
+        debug_assert_eq!(self.in_flight(), 0, "snapshot with windows in flight");
         RendererState {
             pending: self.pending.clone(),
             pending_base: self.pending_base,
@@ -1029,6 +1047,10 @@ impl WindowRenderer {
     }
     pub fn windows_done(&self) -> usize {
         self.windows_done
+    }
+    /// Extracted windows not yet completed.
+    pub fn in_flight(&self) -> usize {
+        self.extracted - self.windows_done
     }
     pub fn received(&self) -> u64 {
         self.received
@@ -1094,18 +1116,95 @@ impl WindowRenderer {
         }
     }
 
-    /// Runs one window and returns newly finalized samples.
-    fn process(
+    /// Appends model-rate input without running windows. Returns
+    /// samples finalized by the advancing flush bound (unknown
+    /// total only); windows become available through
+    /// `extract_window`.
+    pub fn push_samples(&mut self, samples: &[f32]) -> Vec<f32> {
+        self.pending.extend_from_slice(samples);
+        self.received += samples.len() as u64;
+        let mut out = Vec::new();
+        if self.total.is_none() && self.windows_done > 0 {
+            let bound = (self.windows_done as u64 * self.stride as u64)
+                .min(self.received.saturating_sub(self.chunk as u64));
+            out.extend_from_slice(&self.flush_to(bound));
+        }
+        self.trim_pending();
+        out
+    }
+
+    /// Hands out the next window whose audio is fully received, or
+    /// None when more input (or `close_input`) is needed first.
+    /// Extracted windows may run in parallel on several devices;
+    /// complete them in extraction order.
+    pub fn extract_window(&mut self) -> Option<WindowJob> {
+        let (start, len, is_final) = match self.total {
+            Some(total) => {
+                if total == 0 || self.extracted >= self.starts_total(total) {
+                    return None;
+                }
+                let start = self.start_at(self.extracted, total);
+                if Some(start) <= self.prev_extracted && self.extracted > 0 {
+                    return None;
+                }
+                let len = if total <= self.chunk as u64 {
+                    total as usize
+                } else {
+                    self.chunk
+                };
+                if self.received < start + len as u64 {
+                    return None;
+                }
+                (start, len, self.extracted + 1 >= self.starts_total(total))
+            }
+            None => {
+                let start = self.extracted as u64 * self.stride as u64;
+                // A regular window is certain only once audio exists
+                // beyond it; otherwise it might be the final aligned
+                // window, chosen in close_input.
+                if self.received <= start + self.chunk as u64 {
+                    return None;
+                }
+                (start, self.chunk, false)
+            }
+        };
+        let offset = (start - self.pending_base) as usize;
+        let audio = self.pending[offset..offset + len].to_vec();
+        self.prev_extracted = Some(start);
+        self.extracted += 1;
+        self.next_start = match self.total {
+            Some(total) => {
+                if self.extracted < self.starts_total(total) {
+                    self.start_at(self.extracted, total)
+                } else {
+                    total
+                }
+            }
+            None => self.extracted as u64 * self.stride as u64,
+        };
+        self.trim_pending();
+        Some(WindowJob { start, is_final, audio })
+    }
+
+    /// Marks the input complete: the final aligned window (if any)
+    /// becomes extractable.
+    pub fn close_input(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.total = Some(self.received);
+        }
+    }
+
+    /// Accumulates one completed window (in extraction order) and
+    /// returns newly finalized voice samples.
+    pub fn complete_window(
         &mut self,
         start: u64,
-        len: usize,
         is_final: bool,
-        forward: &mut dyn FnMut(&[f32]) -> Vec<f32>,
+        voice: &[f32],
         progress: &dyn Fn(usize, Option<usize>, u64),
     ) -> Vec<f32> {
-        let offset = (start - self.pending_base) as usize;
-        let voice = forward(&self.pending[offset..offset + len]);
-        debug_assert_eq!(voice.len(), len);
+        let len = voice.len();
         let mut w = vec![1.0f32; len];
         if let Some(prev) = self.prev_start {
             let fade_in = (prev + self.chunk as u64).saturating_sub(self.overlap as u64 + start) as usize;
@@ -1137,26 +1236,21 @@ impl WindowRenderer {
         }
         self.prev_start = Some(start);
         self.windows_done += 1;
-        self.next_start = match self.total {
-            Some(total) => {
-                if self.windows_done < self.starts_total(total) {
-                    self.start_at(self.windows_done, total)
-                } else {
-                    total
-                }
-            }
-            None => self.windows_done as u64 * self.stride as u64,
-        };
         let bound = if is_final {
             self.total.unwrap_or(self.received)
         } else {
             match self.total {
-                Some(_) => self.next_start,
+                Some(total) => {
+                    if self.windows_done < self.starts_total(total) {
+                        self.start_at(self.windows_done, total)
+                    } else {
+                        total
+                    }
+                }
                 // The final window may start before the next regular
                 // start; only samples no future window can touch
                 // are final. Future starts are >= received - chunk.
-                None => self
-                    .next_start
+                None => (self.windows_done as u64 * self.stride as u64)
                     .min(self.received.saturating_sub(self.chunk as u64)),
             }
         };
@@ -1164,6 +1258,12 @@ impl WindowRenderer {
         let out = self.flush_to(bound);
         self.trim_pending();
         out
+    }
+
+    /// Flushes the accumulated tail after the final window.
+    pub fn flush_tail(&mut self) -> Vec<f32> {
+        let total = self.total.unwrap_or(self.received);
+        self.flush_to(total)
     }
 
     /// Pushes model-rate input; returns finalized voice samples.
@@ -1175,46 +1275,11 @@ impl WindowRenderer {
         forward: &mut dyn FnMut(&[f32]) -> Vec<f32>,
         progress: &dyn Fn(usize, Option<usize>, u64),
     ) -> Vec<f32> {
-        self.pending.extend_from_slice(samples);
-        self.received += samples.len() as u64;
-        let mut out = Vec::new();
-        loop {
-            match self.total {
-                Some(total) => {
-                    if self.windows_done >= self.starts_total(total) {
-                        break;
-                    }
-                    let start = self.next_start;
-                    let len = if total <= self.chunk as u64 {
-                        total as usize
-                    } else {
-                        self.chunk
-                    };
-                    if self.received < start + len as u64 {
-                        break;
-                    }
-                    let is_final = self.windows_done + 1 >= self.starts_total(total);
-                    out.extend_from_slice(&self.process(start, len, is_final, forward, progress));
-                }
-                None => {
-                    let start = self.next_start;
-                    // A regular window is certain only once audio
-                    // exists beyond it; otherwise it might be the
-                    // final aligned window, chosen in finish().
-                    if self.received <= start + self.chunk as u64 {
-                        break;
-                    }
-                    out.extend_from_slice(&self.process(start, self.chunk, false, forward, progress));
-                }
-            }
+        let mut out = self.push_samples(samples);
+        while let Some(job) = self.extract_window() {
+            let voice = forward(&job.audio);
+            out.extend_from_slice(&self.complete_window(job.start, job.is_final, &voice, progress));
         }
-        if self.total.is_none() && self.windows_done > 0 {
-            let bound = self
-                .next_start
-                .min(self.received.saturating_sub(self.chunk as u64));
-            out.extend_from_slice(&self.flush_to(bound));
-        }
-        self.trim_pending();
         out
     }
 
@@ -1225,32 +1290,16 @@ impl WindowRenderer {
         forward: &mut dyn FnMut(&[f32]) -> Vec<f32>,
         progress: &dyn Fn(usize, Option<usize>, u64),
     ) -> Vec<f32> {
-        if self.finished {
+        self.close_input();
+        if self.received == 0 {
             return Vec::new();
         }
-        self.finished = true;
-        let total = self.received;
-        self.total = Some(total);
         let mut out = Vec::new();
-        if total == 0 {
-            return out;
+        while let Some(job) = self.extract_window() {
+            let voice = forward(&job.audio);
+            out.extend_from_slice(&self.complete_window(job.start, job.is_final, &voice, progress));
         }
-        while self.windows_done < self.starts_total(total) {
-            let start = self.start_at(self.windows_done, total);
-            if Some(start) <= self.prev_start && self.windows_done > 0 {
-                break;
-            }
-            self.next_start = start;
-            let start = start.max(self.pending_base);
-            let len = if total <= self.chunk as u64 {
-                total as usize
-            } else {
-                (self.chunk as u64).min(total - start) as usize
-            };
-            let is_final = self.windows_done + 1 >= self.starts_total(total);
-            out.extend_from_slice(&self.process(start, len, is_final, forward, progress));
-        }
-        out.extend_from_slice(&self.flush_to(total));
+        out.extend_from_slice(&self.flush_tail());
         out
     }
 }
