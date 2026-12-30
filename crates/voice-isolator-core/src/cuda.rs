@@ -44,15 +44,29 @@ impl DeviceChoice {
         match text {
             "auto" => Ok(DeviceChoice::Auto),
             "cpu" => Ok(DeviceChoice::Cpu),
-            "cuda" => Ok(DeviceChoice::Cuda(vec![0])),
+            // Empty index list means every supported GPU.
+            "cuda" => Ok(DeviceChoice::Cuda(Vec::new())),
             other => {
                 if let Some(rest) = other.strip_prefix("cuda:") {
-                    let index: usize = rest
-                        .parse()
-                        .map_err(|_| format!("bad device '{text}' (expected auto, cpu, cuda or cuda:N)"))?;
-                    Ok(DeviceChoice::Cuda(vec![index]))
+                    let mut indices = Vec::new();
+                    for part in rest.split(',') {
+                        let index: usize = part.parse().map_err(|_| {
+                            format!("bad device '{text}' (expected auto, cpu, cuda or cuda:N[,M...])")
+                        })?;
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
+                    }
+                    if indices.is_empty() {
+                        return Err(format!(
+                            "bad device '{text}' (expected auto, cpu, cuda or cuda:N[,M...])"
+                        ));
+                    }
+                    Ok(DeviceChoice::Cuda(indices))
                 } else {
-                    Err(format!("bad device '{text}' (expected auto, cpu, cuda or cuda:N)"))
+                    Err(format!(
+                        "bad device '{text}' (expected auto, cpu, cuda or cuda:N[,M...])"
+                    ))
                 }
             }
         }
@@ -1545,7 +1559,8 @@ mod tests {
     fn device_choice_parses() {
         assert_eq!(DeviceChoice::parse("auto").unwrap(), DeviceChoice::Auto);
         assert_eq!(DeviceChoice::parse("cpu").unwrap(), DeviceChoice::Cpu);
-        assert_eq!(DeviceChoice::parse("cuda").unwrap(), DeviceChoice::Cuda(vec![0]));
+        assert_eq!(DeviceChoice::parse("cuda").unwrap(), DeviceChoice::Cuda(vec![]));
+        assert_eq!(DeviceChoice::parse("cuda:0,2").unwrap(), DeviceChoice::Cuda(vec![0, 2]));
         assert_eq!(DeviceChoice::parse("cuda:2").unwrap(), DeviceChoice::Cuda(vec![2]));
         assert!(DeviceChoice::parse("gpu").is_err());
         assert!(DeviceChoice::parse("cuda:x").is_err());

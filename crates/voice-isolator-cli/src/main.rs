@@ -56,13 +56,18 @@ OPTIONS:
                               executable, then ./models/denoiser-q4.viq
         --threads <n>         Worker threads per file (default: all
                               cores divided by --jobs)
-        --device <name>       auto (default), cpu, cuda or cuda:N.
-                              Auto uses the first CUDA GPU when the
-                              NVIDIA driver and a supported GPU
-                              (compute capability 7.5+) are present
-                              and falls back to CPU otherwise, with
-                              a warning. The device actually used
-                              is reported in --json events
+        --device <name>       auto (default), cpu, cuda, cuda:N or
+                              cuda:N,M. Auto and cuda use every
+                              supported CUDA GPU (compute capability
+                              7.5+) when the NVIDIA driver is present
+                              and fall back to CPU otherwise, with
+                              a warning. Windows are queued across
+                              GPUs; parallel windows per GPU scale
+                              with VRAM. The devices actually used
+                              are reported in --json events
+        --batch <n>           Windows computed in parallel across
+                              all devices (default: auto, one per
+                              compute slot)
         --overlap <seconds>   Window overlap (default: 0.5, model
                               config is 2; smaller is faster)
         --output-format <f>   auto (default), float32 or pcm16.
@@ -102,6 +107,7 @@ struct Args {
     model: Option<PathBuf>,
     threads: usize,
     device: DeviceChoice,
+    batch: usize,
     output_format: OutputFormatChoice,
     checkpoint: CheckpointMode,
     resume: bool,
@@ -265,6 +271,7 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
         model: None,
         threads: 0,
         device: DeviceChoice::Auto,
+        batch: 0,
         output_format: OutputFormatChoice::Auto,
         checkpoint: CheckpointMode::Auto,
         resume: false,
@@ -334,6 +341,14 @@ fn parse_args(argv: &[String]) -> Result<Parsed, String> {
             "--device" => {
                 let v = value("--device")?;
                 args.device = DeviceChoice::parse(&v).map_err(|e| usage_error(&e))?;
+            }
+            "--batch" => {
+                let v = value("--batch")?;
+                args.batch = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or_else(|| usage_error("--batch needs an integer between 1 and 64"))?;
             }
             "--checkpoint" => args.checkpoint = CheckpointMode::On,
             "--no-checkpoint" => args.checkpoint = CheckpointMode::Off,
@@ -771,47 +786,84 @@ fn resolve_devices(
     let wanted: Option<Vec<usize>> = match choice {
         DeviceChoice::Cpu => return cpu(None),
         DeviceChoice::Auto => None,
+        // Empty list (plain "cuda") means every supported GPU.
+        DeviceChoice::Cuda(indices) if indices.is_empty() => None,
         DeviceChoice::Cuda(indices) => Some(indices.clone()),
     };
     let gpus = match probe_gpus() {
         Ok(gpus) => gpus,
         Err(e) => return cpu(Some(format!("CUDA unavailable ({e}); using CPU"))),
     };
-    let picked = match &wanted {
-        None => gpus.iter().find(|gpu| gpu.supported()),
-        Some(indices) => indices
+    let picked: Vec<_> = gpus
+        .iter()
+        .filter(|gpu| gpu.supported())
+        .filter(|gpu| wanted.as_ref().is_none_or(|w| w.contains(&gpu.index)))
+        .cloned()
+        .collect();
+    if picked.is_empty() {
+        let seen: Vec<String> = gpus
             .iter()
-            .find_map(|index| gpus.iter().find(|gpu| gpu.index == *index && gpu.supported())),
-    };
-    let gpu = match picked {
-        Some(gpu) => gpu.clone(),
-        None => {
-            let seen: Vec<String> = gpus
-                .iter()
-                .map(|gpu| {
-                    format!(
-                        "{} (compute {}.{})",
-                        gpu.label(),
-                        gpu.compute_capability.0,
-                        gpu.compute_capability.1
-                    )
-                })
-                .collect();
-            return cpu(Some(format!(
-                "no supported CUDA GPU (need compute capability 7.5+; found {}); using CPU",
-                seen.join(", ")
-            )));
-        }
-    };
-    let engine = match GpuEngine::new(model, gpu, precision_from_env()) {
-        Ok(engine) => engine,
-        Err(e) => return cpu(Some(format!("CUDA setup failed ({e}); using CPU"))),
-    };
-    let label = engine.label();
-    match cuda_spec(engine) {
-        Ok(spec) => (vec![spec], label, None),
-        Err(e) => cpu(Some(format!("CUDA setup failed ({e}); using CPU"))),
+            .map(|gpu| {
+                format!(
+                    "{} (compute {}.{})",
+                    gpu.label(),
+                    gpu.compute_capability.0,
+                    gpu.compute_capability.1
+                )
+            })
+            .collect();
+        return cpu(Some(format!(
+            "no supported CUDA GPU (need compute capability 7.5+; found {}); using CPU",
+            seen.join(", ")
+        )));
     }
+    // One engine per GPU (weights uploaded once per GPU) and
+    // parallel window slots scaled by VRAM: a slot measured
+    // about 1.6 GiB peak on a T4 including weights, so budget
+    // 4 GiB per slot and cap at 4 to bound host RAM and queue
+    // latency. A GPU that fails setup is skipped with a warning;
+    // CPU only takes over when no GPU works at all.
+    let mut specs = Vec::new();
+    let mut labels = Vec::new();
+    let mut warnings = Vec::new();
+    for gpu in picked {
+        let engine = match GpuEngine::new(model, gpu.clone(), precision_from_env()) {
+            Ok(engine) => engine,
+            Err(e) => {
+                warnings.push(format!("{} setup failed ({e})", gpu.label()));
+                continue;
+            }
+        };
+        let slots = ((gpu.total_mem / (4 * 1024 * 1024 * 1024)) as usize).clamp(1, 4);
+        let mut made = 0;
+        for _ in 0..slots {
+            match cuda_spec(engine.clone()) {
+                Ok(spec) => {
+                    specs.push(spec);
+                    made += 1;
+                }
+                Err(e) => {
+                    warnings.push(format!("{} slot failed ({e})", gpu.label()));
+                    break;
+                }
+            }
+        }
+        if made > 0 {
+            labels.push(format!("{} x{made}", engine.label()));
+        }
+    }
+    if specs.is_empty() {
+        return cpu(Some(format!(
+            "CUDA setup failed ({}); using CPU",
+            warnings.join("; ")
+        )));
+    }
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
+    (specs, labels.join(" + "), warning)
 }
 
 fn run(args: Args) -> i32 {
@@ -905,7 +957,8 @@ fn run(args: Args) -> i32 {
         Mutex::new((0..args.inputs.len()).map(|_| None).collect());
     std::thread::scope(|scope| {
         let mut pool = WindowPool::spawn(scope, &model, specs, device_label.clone());
-        pool.in_flight_limit = pool.slots.div_ceil(jobs).max(1);
+        let in_flight = if args.batch > 0 { args.batch } else { pool.slots };
+        pool.in_flight_limit = in_flight.div_ceil(jobs).max(1);
         let jobs_list: Vec<FileJob> = args
             .inputs
             .iter()
